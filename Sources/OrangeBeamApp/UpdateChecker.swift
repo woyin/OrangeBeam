@@ -1,0 +1,258 @@
+import Foundation
+import OrangeBeamCore
+
+/// Update check: reads the public GitHub release list on a URLSession task
+/// and reports on main. It never downloads or installs anything; Homebrew
+/// installs are pointed at `brew upgrade`, others at the release page.
+final class UpdateChecker {
+    enum Outcome: Equatable {
+        case upToDate(current: Version)
+        case available(version: Version, release: Release)
+
+        var availableUpdate: AvailableUpdate? {
+            guard case let .available(version, release) = self else { return nil }
+            return AvailableUpdate(version: version.asString, url: release.url)
+        }
+    }
+
+    struct AvailableUpdate: Equatable {
+        let version: String
+        let url: String
+    }
+
+    private struct FetchFailure: Error {
+        let message: String
+        let retryable: Bool
+    }
+
+    static let releasesAPI = URL(
+        string: "https://api.github.com/repos/woyin/OrangeBeam/releases?per_page=20"
+    )!
+    static let releasesPage = "https://github.com/woyin/OrangeBeam/releases"
+    static let brewUpgradeCommand = "brew upgrade --cask orange-beam"
+    /// How often a due check is re-evaluated after it ran, failed or did not
+    /// start (for example while offline). Short enough that a network that
+    /// comes up later is retried, long enough not to hammer GitHub.
+    static let duePeriod: TimeInterval = 600.0
+
+    /// The running version never changes, so parse it once.
+    static let packageVersion: Version = {
+        guard let parsed = Version.parse(orangeBeamVersion) else {
+            fatalError("invalid package version \(orangeBeamVersion)")
+        }
+        return parsed
+    }()
+
+    let currentVersion: Version
+    let session: URLSession
+    /// Attempts per check (including the first) before reporting failure.
+    var maxAttempts = 3
+    /// Base delay between retries; multiplied by the attempt number.
+    var retryDelay: TimeInterval = 1.0
+
+    private(set) var isChecking = false
+    private(set) var availableUpdate: AvailableUpdate?
+    private(set) var lastFailure: String?
+    /// Monotonic deadline (same clock as `maybeCheck(now:))) for scheduled checks.
+    private(set) var updateDueAt: TimeInterval = 0
+    /// Shared callback for every finished check, in addition to per-call ones.
+    var onResult: ((Result<Outcome, Error>) -> Void)?
+
+    init(
+        currentVersion: Version = UpdateChecker.packageVersion,
+        session: URLSession = .shared
+    ) {
+        self.currentVersion = currentVersion
+        self.session = session
+    }
+
+    /// Published releases from the GitHub API response; drafts are skipped.
+    static func parseReleases(_ data: Data) throws -> [Release] {
+        let object: Any
+        do {
+            object = try JSONSerialization.jsonObject(with: data, options: [])
+        } catch {
+            throw MessageError(error.localizedDescription)
+        }
+        guard let list = object as? [[String: Any]] else {
+            throw MessageError("GitHub 返回的发布列表格式不对")
+        }
+        var releases: [Release] = []
+        for entry in list {
+            if boolValue(entry["draft"]) { continue }
+            guard
+                let tag = entry["tag_name"] as? String,
+                let url = entry["html_url"] as? String
+            else { continue }
+            releases.append(
+                Release(tag: tag, prerelease: boolValue(entry["prerelease"]), url: url)
+            )
+        }
+        return releases
+    }
+
+    private static func boolValue(_ value: Any?) -> Bool {
+        if let flag = value as? Bool { return flag }
+        if let number = value as? NSNumber { return number.boolValue }
+        return false
+    }
+
+    static func outcome(current: Version, releases: [Release]) -> Outcome {
+        if let found = newerRelease(current: current, releases: releases) {
+            return .available(version: found.version, release: found.release)
+        }
+        return .upToDate(current: current)
+    }
+
+    static func installedWithHomebrew() -> Bool {
+        [
+            "/opt/homebrew/Caskroom/orange-beam",
+            "/usr/local/Caskroom/orange-beam",
+        ].contains { FileManager.default.fileExists(atPath: $0) }
+    }
+
+    /// Start a check. Returns false when a check is already running.
+    @discardableResult
+    func check(
+        manual: Bool = false,
+        completion: ((Result<Outcome, Error>) -> Void)? = nil
+    ) -> Bool {
+        if isChecking {
+            return false
+        }
+        isChecking = true
+        attempt(1, manual: manual, completion: completion)
+        return true
+    }
+
+    private func attempt(
+        _ attemptNumber: Int,
+        manual: Bool,
+        completion: ((Result<Outcome, Error>) -> Void)?
+    ) {
+        var request = URLRequest(
+            url: Self.releasesAPI,
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            timeoutInterval: 15
+        )
+        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        request.setValue(
+            "OrangeBeam/\(currentVersion.asString)",
+            forHTTPHeaderField: "User-Agent"
+        )
+        let task = session.dataTask(with: request) { [weak self] data, response, error in
+            guard let self else { return }
+            let result: Result<[Release], FetchFailure>
+            if let error {
+                result = .failure(
+                    FetchFailure(
+                        message: "无法访问 GitHub：\(error.localizedDescription)",
+                        retryable: true
+                    )
+                )
+            } else if let http = response as? HTTPURLResponse {
+                if !(200...299).contains(http.statusCode) {
+                    let retryable = http.statusCode == 429 || (500...599).contains(http.statusCode)
+                    result = .failure(
+                        FetchFailure(
+                            message: "无法访问 GitHub：HTTP \(http.statusCode)",
+                            retryable: retryable
+                        )
+                    )
+                } else if let data {
+                    result = Self.decode(data)
+                } else {
+                    result = .failure(
+                        FetchFailure(message: "无法访问 GitHub：没有返回数据", retryable: true)
+                    )
+                }
+            } else if let data {
+                result = Self.decode(data)
+            } else {
+                result = .failure(
+                    FetchFailure(message: "无法访问 GitHub：没有返回数据", retryable: true)
+                )
+            }
+            DispatchQueue.main.async {
+                self.handle(
+                    result,
+                    attempt: attemptNumber,
+                    manual: manual,
+                    completion: completion
+                )
+            }
+        }
+        task.resume()
+    }
+
+    private static func decode(_ data: Data) -> Result<[Release], FetchFailure> {
+        do {
+            return .success(try parseReleases(data))
+        } catch {
+            return .failure(FetchFailure(message: errorMessage(error), retryable: false))
+        }
+    }
+
+    private func handle(
+        _ result: Result<[Release], FetchFailure>,
+        attempt attemptNumber: Int,
+        manual: Bool,
+        completion: ((Result<Outcome, Error>) -> Void)?
+    ) {
+        switch result {
+        case let .failure(failure):
+            if failure.retryable && attemptNumber < maxAttempts {
+                let delay = retryDelay * Double(attemptNumber)
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                    guard let self, self.isChecking else { return }
+                    self.attempt(attemptNumber + 1, manual: manual, completion: completion)
+                }
+                return
+            }
+            isChecking = false
+            lastFailure = failure.message
+            let error = MessageError(failure.message)
+            let outcome: Result<Outcome, Error> = .failure(error)
+            completion?(outcome)
+            onResult?(outcome)
+        case let .success(releases):
+            isChecking = false
+            lastFailure = nil
+            let outcome = Self.outcome(current: currentVersion, releases: releases)
+            availableUpdate = outcome.availableUpdate
+            let report: Result<Outcome, Error> = .success(outcome)
+            completion?(report)
+            onResult?(report)
+        }
+    }
+
+    /// Scheduled check, evaluated at most once per due period. Without a demo
+    /// session, returns true when a request was started.
+    @discardableResult
+    func maybeCheck(
+        now: TimeInterval,
+        settings: Settings,
+        unixNow: UInt64 = UInt64(Date().timeIntervalSince1970),
+        isDemo: Bool = false,
+        completion: ((Result<Outcome, Error>) -> Void)? = nil
+    ) -> Bool {
+        if now < updateDueAt || isDemo {
+            return false
+        }
+        // A manual check that is still running becomes the successful check when
+        // it ends; do not schedule another one behind it.
+        if isChecking {
+            return false
+        }
+        let due = settings.updateCheck.isDue(
+            lastCheck: settings.lastUpdateCheck,
+            now: unixNow
+        )
+        // Never retry faster than this, whether the check never started or failed.
+        updateDueAt = now + Self.duePeriod
+        if due {
+            return check(manual: false, completion: completion)
+        }
+        return false
+    }
+}

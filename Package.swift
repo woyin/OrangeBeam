@@ -1,0 +1,39 @@
+// swift-tools-version: 5.9
+import PackageDescription
+
+let package = Package(
+    name: "OrangeBeam",
+    platforms: [
+        .macOS(.v13),
+    ],
+    products: [
+        .library(name: "OrangeBeamCore", targets: ["OrangeBeamCore"]),
+        .executable(name: "orange-beam", targets: ["OrangeBeamApp"]),
+    ],
+    targets: [
+        .target(
+            name: "OrangeBeamCore",
+            path: "Sources/OrangeBeamCore"
+        ),
+        .executableTarget(
+            name: "OrangeBeamApp",
+            dependencies: ["OrangeBeamCore"],
+            path: "Sources/OrangeBeamApp",
+            linkerSettings: [
+                .linkedFramework("AppKit"),
+                .linkedFramework("Carbon"),
+                .linkedFramework("CoreGraphics"),
+                .linkedFramework("CoreImage"),
+                .linkedFramework("CoreMedia"),
+                .linkedFramework("IOKit"),
+                .linkedFramework("QuartzCore"),
+                .linkedFramework("ScreenCaptureKit"),
+            ]
+        ),
+        .executableTarget(
+            name: "OrangeBeamCoreTests",
+            dependencies: ["OrangeBeamCore"],
+            path: "Tests/OrangeBeamCoreTests"
+        ),
+    ]
+)
