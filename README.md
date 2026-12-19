@@ -4,7 +4,7 @@
 
 用 Swift、AppKit 和 IOKit 实现的 macOS 菜单栏工具，面向第一代 Logitech Spotlight，优先支持蓝牙。支持 Apple Silicon，部署目标为 macOS 13 及以上。
 
-**1.0-beta.3 测试版**。旧版蓝牙实测记录保留在 [验证记录](docs/VALIDATION.md)。Swift 版仍需验证实体遥控器的速度、休眠重连、USB 接收器和多屏放映。
+**1.0.0-rc.1 候选发布版（RC1）**。旧版蓝牙实测记录保留在 [验证记录](docs/VALIDATION.md)。Swift 版仍需验证实体遥控器的速度、休眠重连、USB 接收器和多屏放映。
 
 ## 快速使用
 
