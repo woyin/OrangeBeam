@@ -60,7 +60,6 @@ enum RemoteCommand {
     /// Change POINTER_SPEED through the live lease, relative to the baseline.
     /// customPercent resolves a .custom preset at execution time.
     case setPointerSpeed(preset: PointerSpeedPreset, customPercent: Int)
-    case stop
 }
 
 /// Worker result plus controls whose restoration failed; returned through
@@ -94,12 +93,12 @@ private final class RemoteInbox {
     private var commands: [RemoteCommand] = []
     private var closed = false
 
-    func push(_ command: RemoteCommand) {
+    func push(_ command: RemoteCommand) -> Bool {
         lock.lock()
-        if !closed {
-            commands.append(command)
-        }
-        lock.unlock()
+        defer { lock.unlock() }
+        guard !closed else { return false }
+        commands.append(command)
+        return true
     }
 
     func drain() -> [RemoteCommand] {
@@ -118,6 +117,47 @@ private final class RemoteInbox {
     }
 }
 
+/// The thread owns completion independently of the public worker handle, so
+/// releasing the handle can still stop and join the active session.
+private final class RemoteCompletion {
+    private let condition = NSCondition()
+    private var outcome: RemoteOutcome?
+    private var recovery: Unrestored
+
+    init(unrestored: Unrestored) { recovery = unrestored }
+
+    var isFinished: Bool {
+        condition.lock()
+        defer { condition.unlock() }
+        return outcome != nil
+    }
+
+    func remember(_ record: Unrestored) {
+        condition.lock()
+        recovery = record
+        condition.unlock()
+    }
+
+    func complete(_ result: RemoteOutcome) {
+        condition.lock()
+        outcome = result
+        condition.broadcast()
+        condition.unlock()
+    }
+
+    func join(timeout: TimeInterval, onWorker: Bool) -> RemoteOutcome {
+        condition.lock()
+        defer { condition.unlock() }
+        let deadline = Date().addingTimeInterval(timeout)
+        while outcome == nil && !onWorker {
+            if !condition.wait(until: deadline) { break }
+        }
+        return outcome ?? RemoteOutcome(
+            error: "遥控器清理尚未完成；已保留恢复记录。", unrestored: recovery
+        )
+    }
+}
+
 // MARK: - Worker
 
 /// Enumeration stays on AppKit's enduring main run loop; device I/O runs in a
@@ -128,16 +168,11 @@ final class RemoteWorker {
 
     private let stopFlag = RemoteFlag()
     private let inbox = RemoteInbox()
-    private let notify: (RemoteEvent) -> Void
-    private let pointerSpeed: PointerSpeedPreset
-    private let finished = DispatchSemaphore(value: 0)
+    private let completion: RemoteCompletion
     private var thread: Thread?
-    private var outcome = RemoteOutcome(error: nil, unrestored: [])
-    private var joined = false
 
-    private init(pointerSpeed: PointerSpeedPreset, notify: @escaping (RemoteEvent) -> Void) {
-        self.pointerSpeed = pointerSpeed
-        self.notify = notify
+    private init(unrestored: Unrestored) {
+        completion = RemoteCompletion(unrestored: unrestored)
     }
 
     /// Enumerates on the calling (main) thread, then opens the vendor interface
@@ -163,23 +198,35 @@ final class RemoteWorker {
             )
         }
 
-        let worker = RemoteWorker(pointerSpeed: pointerSpeed, notify: notify)
+        return start(unrestored: unrestored, pointerSpeed: pointerSpeed, isBluetooth: info.isBluetooth,
+                     open: {
+                         try ensureInputAvailable()
+                         return try HIDDeviceSession(device: info.device)
+                     }, secureInput: secureInputEnabled, notify: notify)
+    }
+
+    static func start(
+        unrestored: Unrestored,
+        pointerSpeed: PointerSpeedPreset,
+        isBluetooth: Bool,
+        open: @escaping () throws -> RemoteDeviceSession,
+        secureInput: @escaping () -> Bool = { false },
+        notify: @escaping (RemoteEvent) -> Void
+    ) -> RemoteWorker {
+        let worker = RemoteWorker(unrestored: unrestored)
+        let completion = worker.completion
+        let inbox = worker.inbox
         let run = RemoteRun(
-            info: info,
-            preset: pointerSpeed,
-            stop: worker.stopFlag,
-            inbox: worker.inbox,
-            notify: notify
+            isBluetooth: isBluetooth, open: open, secureInput: secureInput,
+            preset: pointerSpeed, observed: unrestored,
+            stop: worker.stopFlag, inbox: worker.inbox,
+            remember: completion.remember, notify: notify
         )
-        let thread = Thread { [weak worker] in
+        let thread = Thread {
             let result = run.execute()
-            // Hide promptly, then announce the end; join() supplies the outcome.
-            notify(.topHeld(false))
+            inbox.close()
+            completion.complete(result)
             notify(.disconnected)
-            if let worker {
-                worker.outcome = result
-                worker.finished.signal()
-            }
         }
         thread.name = "orange-beam Spotlight HID"
         worker.thread = thread
@@ -204,40 +251,25 @@ final class RemoteWorker {
     }
 
     var isRunning: Bool {
-        !joined && !stopFlag.isSet
+        !completion.isFinished && !stopFlag.isSet
     }
 
-    /// Stops the worker and blocks until it restored every lease it could.
-    /// Safe to call twice; the second call returns the same outcome.
+    /// Requests cleanup and waits up to the join deadline. Callers can join
+    /// again after a timeout to collect the verified result.
     func stop() -> RemoteOutcome {
         stopFlag.set()
         inbox.close()
         return join()
     }
 
-    /// Synchronous join: waits for the worker thread to finish restoring the
-    /// controls and pointer speed, then returns its outcome. Safe to call more
-    /// than once; the worker signals before delivering its last events.
     @discardableResult
-    func join() -> RemoteOutcome {
-        if !joined {
-            joined = true
-            if let thread, !thread.isFinished {
-                // Every read and transaction has a finite deadline; this bound
-                // only protects a quit from a wedged device.
-                if finished.wait(timeout: .now() + 15) == .timedOut {
-                    logStandardError("REMOTE worker did not finish in time; forcing close")
-                }
-            }
-            thread = nil
-        }
-        return outcome
+    func join(timeout: TimeInterval = 15) -> RemoteOutcome {
+        completion.join(timeout: timeout, onWorker: Thread.current === thread)
     }
 
     private func enqueue(_ command: RemoteCommand) -> Bool {
-        guard !joined, !stopFlag.isSet else { return false }
-        inbox.push(command)
-        return true
+        guard !stopFlag.isSet else { return false }
+        return inbox.push(command)
     }
 
     deinit {
@@ -297,13 +329,16 @@ private final class RemoteRun {
     private static let presenterControl: UInt16 = 0x1a00
     private static let batteryStatus: UInt16 = 0x1000
 
-    private let info: HIDInterfaceInfo
+    private let isBluetooth: Bool
+    private let open: () throws -> RemoteDeviceSession
+    private let secureInput: () -> Bool
     private let preset: PointerSpeedPreset
     private let stop: RemoteFlag
     private let inbox: RemoteInbox
     private let notify: (RemoteEvent) -> Void
 
-    private var session: HIDDeviceSession?
+    private let remember: (Unrestored) -> Void
+    private var session: RemoteDeviceSession?
     private var transport: Transport?
     private let index: UInt8 = 1
     private var feature: UInt8 = 0
@@ -311,39 +346,44 @@ private final class RemoteRun {
     private var batteryFeature: UInt8?
     private var speedFeature: UInt8?
     private var speedLease: TemporaryPointerSpeed?
-    private var topLease: TemporaryTopButton?
     private var gestureLeases: [TemporaryTopButton] = []
     private var pageKeyLeases: [TemporaryTopButton] = []
-    /// Controls this session leased, with their originals.
-    private var leased: Unrestored = []
     /// Crash-recovery record: leftovers this session could not resolve plus
     /// every control it now diverts.
     private var observed: Unrestored
     private var buttons: ButtonReader?
+    private var keysDown = false
 
     init(
-        info: HIDInterfaceInfo,
+        isBluetooth: Bool,
+        open: @escaping () throws -> RemoteDeviceSession,
+        secureInput: @escaping () -> Bool,
         preset: PointerSpeedPreset,
+        observed: Unrestored,
         stop: RemoteFlag,
         inbox: RemoteInbox,
+        remember: @escaping (Unrestored) -> Void,
         notify: @escaping (RemoteEvent) -> Void
     ) {
-        self.info = info
+        self.isBluetooth = isBluetooth
+        self.open = open
+        self.secureInput = secureInput
+        self.remember = remember
         self.preset = preset
         self.stop = stop
         self.inbox = inbox
         self.notify = notify
-        self.observed = []
+        self.observed = observed
     }
 
     func execute() -> RemoteOutcome {
         var failure: String?
         do {
-            try ensureInputAvailable()
-            let session = try HIDDeviceSession(device: info.device)
+            guard !stop.isSet else { return finish(failure: nil) }
+            let session = try open()
             self.session = session
             try configure(session)
-            failure = runLoop(session)
+            try runLoop(session)
         } catch let error {
             failure = errorMessage(error)
         }
@@ -352,9 +392,11 @@ private final class RemoteRun {
 
     // MARK: Setup
 
-    private func configure(_ session: HIDDeviceSession) throws {
-        let transport: Transport = { request in
-            try transact(session, request: request)
+    private func configure(_ session: RemoteDeviceSession) throws {
+        let transport: Transport = { [weak self] request in
+            try transactObserving(session, request: request, raw: { self?.handleKeyboard($0) }) {
+                self?.buttons?.handle($0)
+            }
         }
         self.transport = transport
 
@@ -366,25 +408,22 @@ private final class RemoteRun {
             throw MessageError("遥控器未提供顶键控制功能。")
         }
         self.feature = feature
+        buttons = ButtonReader(address: address, feature: feature, notify: notify)
+        func resolve(_ code: UInt16) throws -> UInt8? {
+            let request = featureRequest(device: index, code: code)
+            return try featureIndex(reply: transport(request), request: request)
+        }
         // Vibration, battery and speed are optional; a failed lookup only hides them.
-        presenter = try? resolveFeature(session, index: index, code: Self.presenterControl)
-        batteryFeature = try? resolveFeature(session, index: index, code: Self.batteryStatus)
-        speedFeature = try? resolveFeature(session, index: index, code: POINTER_SPEED_FEATURE)
+        presenter = try? resolve(Self.presenterControl)
+        batteryFeature = try? resolve(Self.batteryStatus)
+        speedFeature = try? resolve(POINTER_SPEED_FEATURE)
 
         if stop.isSet {
             return
         }
         // The top hold is required. Gesture controls are optional: one already
         // owned by another client is left untouched and reported instead.
-        let top = try TemporaryTopButton.startOrAdopt(
-            transport: transport,
-            index: index,
-            feature: feature,
-            cid: TOP_HOLD,
-            unrestored: leftover(TOP_HOLD)
-        )
-        topLease = top
-        leased = [UnrestoredEntry(cid: TOP_HOLD, reporting: top.original)]
+        gestureLeases.append(try acquire(TOP_HOLD, transport: transport))
 
         var unavailable: [String] = []
         let gestures: [(UInt16, String)] = [
@@ -395,15 +434,7 @@ private final class RemoteRun {
         for (cid, name) in gestures {
             if stop.isSet { break }
             do {
-                let lease = try TemporaryTopButton.startOrAdopt(
-                    transport: transport,
-                    index: index,
-                    feature: feature,
-                    cid: cid,
-                    unrestored: leftover(cid)
-                )
-                leased.append(UnrestoredEntry(cid: cid, reporting: lease.original))
-                gestureLeases.append(lease)
+                gestureLeases.append(try acquire(cid, transport: transport))
             } catch let error {
                 logStandardError("REMOTE gesture \(hex4(cid)) unavailable: \(errorMessage(error))")
                 unavailable.append(name)
@@ -413,20 +444,18 @@ private final class RemoteRun {
         // Leftover diversions of the short page keys must be restored now, not
         // when a countdown is next set up: otherwise the keys keep ignoring
         // presses after a restart.
-        let restored = restoreLeftovers(
-            transport: transport,
-            index: index,
-            feature: feature,
-            cids: SHORT_PAGE_KEYS,
-            leftover: { self.leftover($0) }
-        )
-        observed.removeAll { restored.contains($0.cid) }
-        // Every leased control is now owned (and will be restored) by this session.
-        let leasedCids = leased.map { $0.cid }
-        observed.removeAll { leasedCids.contains($0.cid) }
+        for cid in SHORT_PAGE_KEYS where leftover(cid) != nil && !stop.isSet {
+            do {
+                let lease = try acquire(cid, transport: transport)
+                _ = restoreLeases([lease])
+            } catch {
+                logStandardError("REMOTE leftover \(hex4(cid)) recovery failed: \(errorMessage(error))")
+            }
+        }
+        guard !stop.isSet else { return }
 
         logStandardError(
-            "REMOTE READY transport=\(info.isBluetooth ? "Bluetooth" : "USB") "
+            "REMOTE READY transport=\(isBluetooth ? "Bluetooth" : "USB") "
                 + "query=\(String(format: "%02x", Int(index))) "
                 + "notifications=\(String(format: "%02x", Int(address))) "
                 + "feature=\(String(format: "%02x", Int(feature))) "
@@ -442,31 +471,24 @@ private final class RemoteRun {
 
         notify(
             .connected(
-                transport: info.isBluetooth ? "蓝牙" : "USB",
+                transport: isBluetooth ? "蓝牙" : "USB",
                 warning: warning,
-                unrestored: startRecord(unresolved: observed, leased: leased)
+                unrestored: observed
             )
         )
 
-        buttons = ButtonReader(address: address, feature: feature, notify: notify)
-        startPointerSpeed(transport: transport)
+        if !stop.isSet { startPointerSpeed(preset, transport: transport) }
     }
 
     /// Reads the hardware baseline, writes the configured preset and reports the
     /// readback. A missing or failing POINTER_SPEED never blocks the buttons.
-    private func startPointerSpeed(transport: @escaping Transport) {
+    private func startPointerSpeed(_ preset: PointerSpeedPreset, transport: @escaping Transport) {
         guard let speedFeature else {
             notify(.pointerSpeedUnavailable("设备未提供指针速度调节（0x2205）"))
             return
         }
-        guard let session else { return }
         do {
-            let reply = try transactObserving(
-                session,
-                request: try getPointerSpeedRequest(device: index, feature: speedFeature)
-            ) { [weak self] report in
-                self?.buttons?.handle(report)
-            }
+            let reply = try transport(try getPointerSpeedRequest(device: index, feature: speedFeature))
             guard let baseline = parsePointerSpeed(reply: reply) else {
                 throw MessageError("设备没有返回当前指针速度")
             }
@@ -494,17 +516,15 @@ private final class RemoteRun {
 
     // MARK: Main loop
 
-    private func runLoop(_ session: HIDDeviceSession) -> String? {
-        var keysDown = false
+    private func runLoop(_ session: RemoteDeviceSession) throws {
         var paused = false
         // Read at once, then every five minutes; the device reports coarse steps.
         var batteryDue = Date()
 
         while !stop.isSet {
             for command in inbox.drain() {
+                if stop.isSet { break }
                 switch command {
-                case .stop:
-                    stop.set()
                 case let .setPageKeysDiverted(divert):
                     takePageKeys(divert)
                 case let .vibrate(reminder):
@@ -517,12 +537,12 @@ private final class RemoteRun {
 
             if let batteryFeature, Date() >= batteryDue {
                 batteryDue = Date().addingTimeInterval(300)
-                readBattery(session, feature: batteryFeature)
+                readBattery(feature: batteryFeature)
             }
 
             // Secure Input (a focused password field) blocks HID reads. Pause
             // with the leases kept; restoring now would fail and strand them.
-            if secureInputEnabled() {
+            if secureInput() {
                 if !paused {
                     paused = true
                     notify(.topHeld(false))
@@ -533,7 +553,7 @@ private final class RemoteRun {
                         )
                     )
                 }
-                Thread.sleep(forTimeInterval: 0.2)
+                _ = try session.readReport(100)
                 continue
             }
             if paused {
@@ -541,24 +561,23 @@ private final class RemoteRun {
                 notify(.message("安全输入已关闭，遥控器已恢复。"))
             }
 
-            guard let bytes = session.readTimeout(100) else { continue }
-            // Keyboard report 1: modifiers, reserved, keys. Page turns arrive
-            // here natively; only the press edge counts.
-            if bytes.first == 0x01, bytes.count >= 3 {
-                let down = bytes[2...].contains { $0 != 0 }
-                if down && !keysDown {
-                    notify(.pageTurn)
-                }
-                keysDown = down
-            }
+            guard let bytes = try session.readReport(100) else { continue }
+            handleKeyboard(bytes)
             if let report = try? Report.parse(bytes) {
                 buttons?.handle(report)
             }
         }
-        return nil
     }
 
-    private func readBattery(_ session: HIDDeviceSession, feature: UInt8) {
+    private func handleKeyboard(_ bytes: [UInt8]) {
+        guard buttons != nil, bytes.first == 0x01, bytes.count >= 3 else { return }
+        let down = bytes[2...].contains { $0 != 0 }
+        if down && !keysDown { notify(.pageTurn) }
+        keysDown = down
+    }
+
+    private func readBattery(feature: UInt8) {
+        guard let transport else { return }
         do {
             let request = try Report.request(
                 device: index,
@@ -566,9 +585,7 @@ private final class RemoteRun {
                 function: 0,
                 softwareId: SOFTWARE_ID
             )
-            let reply = try transactObserving(session, request: request) { [weak self] report in
-                self?.buttons?.handle(report)
-            }
+            let reply = try transport(request)
             let payload = reply.payload
             guard payload.count >= 3 else { return }
             notify(.battery(level: min(payload[0], 100), status: payload[2]))
@@ -578,7 +595,7 @@ private final class RemoteRun {
     }
 
     private func vibrate(_ reminder: String) {
-        guard let presenter, let session else {
+        guard let presenter, let transport else {
             notify(.vibrationFailed(reminder))
             return
         }
@@ -591,9 +608,7 @@ private final class RemoteRun {
                 payload: RemoteWorker.vibrationPayload
             )
             // Button notifications read while waiting are still handled.
-            _ = try transactObserving(session, request: request) { [weak self] report in
-                self?.buttons?.handle(report)
-            }
+            _ = try transport(request)
         } catch let error {
             logStandardError("REMOTE vibration failed: \(errorMessage(error))")
             notify(.vibrationFailed(reminder))
@@ -614,7 +629,7 @@ private final class RemoteRun {
         }
         guard let lease = speedLease else {
             // The initial read failed; retry from a fresh baseline.
-            startPointerSpeed(transport: transport)
+            startPointerSpeed(effective, transport: transport)
             return
         }
         do {
@@ -631,130 +646,135 @@ private final class RemoteRun {
 
     private func takePageKeys(_ divert: Bool) {
         if divert {
-            guard pageKeyLeases.isEmpty else { return }
-            guard let session, transport != nil else { return }
-            // Observing, so a top-button notification arriving mid-takeover is
-            // not lost.
-            let observing: Transport = { request in
-                try transactObserving(session, request: request) { [weak self] report in
-                    self?.buttons?.handle(report)
-                }
-            }
+            guard pageKeyLeases.isEmpty, let transport else { return }
             do {
-                let leases = try leaseControls(
-                    transport: observing,
-                    index: index,
-                    feature: feature,
-                    cids: SHORT_PAGE_KEYS,
-                    leftover: { self.leftover($0) }
-                )
-                let held = leases.map { UnrestoredEntry(cid: $0.control, reporting: $0.original) }
-                // This session now owns these keys.
-                observed.removeAll { entry in held.contains { $0.cid == entry.cid } }
-                pageKeyLeases = leases
-                notify(.pageKeys(.diverted, pageKeyRecord(held: held)))
-            } catch let error {
-                // Setup still works; only adjustment is lost.
+                for cid in SHORT_PAGE_KEYS {
+                    pageKeyLeases.append(try acquire(cid, transport: transport))
+                }
+                notify(.pageKeys(.diverted, pageKeyRecord))
+            } catch {
+                _ = restoreLeases(pageKeyLeases.reversed())
+                pageKeyLeases.removeAll()
                 logStandardError("REMOTE page keys unavailable: \(errorMessage(error))")
-                notify(.pageKeys(.refused, pageKeyRecord(held: [])))
+                notify(.pageKeys(.refused, pageKeyRecord))
             }
         } else {
-            if !pageKeyLeases.isEmpty {
-                restoreLeases(&pageKeyLeases)
-            }
-            notify(.pageKeys(.released, pageKeyRecord(held: [])))
+            let errors = restoreLeases(pageKeyLeases.reversed())
+            pageKeyLeases.removeAll()
+            notify(.pageKeys(errors.isEmpty && pageKeyRecord.isEmpty ? .released : .refused, pageKeyRecord))
         }
     }
 
-    /// The crash-recovery entries that concern the short page keys right now:
-    /// leftovers this session could not resolve, plus the keys it holds.
-    private func pageKeyRecord(held: Unrestored) -> Unrestored {
-        startRecord(unresolved: observed, leased: held).filter { SHORT_PAGE_KEYS.contains($0.cid) }
+    private var pageKeyRecord: Unrestored {
+        observed.filter { SHORT_PAGE_KEYS.contains($0.cid) }
+    }
+
+    /// The core lease can throw after a write with failed rollback. Capture the
+    /// original before that write, so even an unsuccessful acquisition is recoverable.
+    private func acquire(_ cid: UInt16, transport: @escaping Transport) throws -> TemporaryTopButton {
+        var original: Reporting?
+        var attempted = false
+        var rollbackVerified = false
+        let tracked: Transport = { [weak self] request in
+            if request.function == 3, request.softwareId == 0x0a, let original {
+                guard let self else { throw MessageError("遥控器会话已结束") }
+                // Publish the original before checking stop. A timeout can
+                // therefore never return before a subsequent write is recorded.
+                self.record(cid, original)
+                attempted = true
+                guard !self.stop.isSet else { throw MessageError("遥控器正在停止") }
+            }
+            let reply = try transport(request)
+            if request.function == 2 {
+                let actual = try Self.reporting(reply, cid: cid)
+                if request.softwareId == 0x0a && !attempted { original = actual }
+                if request.softwareId == 0x0b && attempted && actual == original {
+                    rollbackVerified = true
+                }
+            }
+            return reply
+        }
+        do {
+            let lease = try TemporaryTopButton.startOrAdopt(
+                transport: tracked, index: index, feature: feature, cid: cid, unrestored: leftover(cid)
+            )
+            record(cid, lease.original)
+            return lease
+        } catch {
+            if rollbackVerified { forget(cid) }
+            throw error
+        }
+    }
+
+    private static func reporting(_ reply: Report, cid: UInt16) throws -> Reporting {
+        let bytes = reply.payload
+        guard bytes.count >= 5, UInt16(bytes[0]) << 8 | UInt16(bytes[1]) == cid else {
+            throw MessageError("按键原值响应不完整")
+        }
+        let mapped = UInt16(bytes[3]) << 8 | UInt16(bytes[4])
+        let high = bytes.count > 5 ? UInt16(bytes[5]) : 0
+        return Reporting(flags: UInt16(bytes[2]) | high << 8, mappedTo: mapped == 0 ? cid : mapped)
+    }
+
+    private func record(_ cid: UInt16, _ original: Reporting) {
+        let entry = UnrestoredEntry(cid: cid, reporting: original)
+        mergeRecord(record: &observed, cids: [cid], entries: [entry])
+        remember(observed)
+    }
+
+    private func forget(_ cid: UInt16) {
+        observed.removeAll { $0.cid == cid }
+        remember(observed)
     }
 
     // MARK: Cleanup
 
     private func finish(failure: String?) -> RemoteOutcome {
-        // Hide promptly on read/disconnection failure, before cleanup transactions.
         notify(.topHeld(false))
-        if !pageKeyLeases.isEmpty {
-            restoreLeases(&pageKeyLeases)
-        }
-        notify(.pageKeys(.released, pageKeyRecord(held: [])))
-
-        var restoreErrors: [String] = []
-        if let top = topLease {
-            gestureLeases.insert(top, at: 0)
-            topLease = nil
-        }
-        for lease in gestureLeases.reversed() {
-            let cid = lease.control
-            let original = lease.original
-            do {
-                try lease.finish()
-            } catch let error {
-                logStandardError("REMOTE control \(hex4(cid)) restore failed: \(errorMessage(error))")
-                restoreErrors.append("\(hex4(cid)): \(errorMessage(error))")
-                observed.append(UnrestoredEntry(cid: cid, reporting: original))
-            }
-        }
+        buttons = nil
+        var restoreErrors = restoreLeases(pageKeyLeases.reversed())
+        pageKeyLeases.removeAll()
+        notify(.pageKeys(pageKeyRecord.isEmpty ? .released : .refused, pageKeyRecord))
+        restoreErrors += restoreLeases(gestureLeases.reversed())
         gestureLeases.removeAll()
 
         if let lease = speedLease, let transport {
             do {
                 try lease.finish(transact: transport)
                 notify(.pointerSpeed(actualRaw: lease.actualRaw, originalRaw: lease.originalRaw))
-            } catch let error {
-                logStandardError("REMOTE pointer speed restore failed: \(errorMessage(error))")
+            } catch {
                 restoreErrors.append("指针速度: \(errorMessage(error))")
             }
         }
         speedLease = nil
-
-        if restoreErrors.isEmpty {
-            logStandardError("REMOTE RESTORED and verified every diverted control")
+        if !observed.isEmpty {
+            restoreErrors.append("仍有 \(observed.count) 项按键恢复记录待核实")
         }
-        let restore = restoreErrors.joined(separator: "; ")
-        let message: String?
-        switch (failure, restoreErrors.isEmpty) {
-        case (nil, true):
-            message = nil
-        case let (error?, true):
-            message = "\(error)；按键原值已恢复并校验。请重新连接。"
-        case (nil, false):
-            message = "RESTORE FAILED: \(restore)"
-        case let (error?, false):
-            message = "\(error); RESTORE FAILED: \(restore)"
-        }
-
+        var problems = [failure].compactMap { $0 }
+        if !restoreErrors.isEmpty { problems.append("RESTORE FAILED: " + restoreErrors.joined(separator: "; ")) }
         session?.close()
         session = nil
         transport = nil
-        buttons = nil
-        return RemoteOutcome(error: message, unrestored: observed)
+        return RemoteOutcome(error: problems.isEmpty ? nil : problems.joined(separator: "; "), unrestored: observed)
     }
 
-    /// Restores every lease and records the ones that failed, so a later
-    /// session can recognise and finish its own leftover diversion.
-    private func restoreLeases(_ leases: inout [TemporaryTopButton]) {
+    private func restoreLeases(_ leases: some Sequence<TemporaryTopButton>) -> [String] {
+        var errors: [String] = []
         for lease in leases {
-            let cid = lease.control
-            let original = lease.original
             do {
                 try lease.finish()
-                logStandardError("REMOTE RESTORED and verified \(hex4(cid))")
-            } catch let error {
-                logStandardError("REMOTE control \(hex4(cid)) restore failed: \(errorMessage(error))")
-                observed.append(UnrestoredEntry(cid: cid, reporting: original))
+                forget(lease.control)
+            } catch {
+                errors.append("\(hex4(lease.control)): \(errorMessage(error))")
             }
         }
-        leases.removeAll()
+        return errors
     }
 
     // MARK: Helpers
 
     private var address: UInt8 {
-        notificationAddress(bluetooth: info.isBluetooth, receiverSlot: index)
+        notificationAddress(bluetooth: isBluetooth, receiverSlot: index)
     }
 
     /// Original state recorded by an earlier session whose restore failed.

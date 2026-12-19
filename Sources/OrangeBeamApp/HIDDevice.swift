@@ -19,10 +19,9 @@ struct HIDInterfaceInfo {
     var device: IOHIDDevice
 }
 
-/// IOHIDManager enumerates asynchronously, so the managers stay referenced for
-/// the whole process: the interface device references they hand out are only
-/// valid while their manager is alive.
-private var retainedManagers: [IOHIDManager] = []
+/// The main run loop owns one manager for the process. Reconnects take a
+/// snapshot of its current devices without recursively running AppKit.
+private var spotlightManager: IOHIDManager?
 
 private func property(_ device: IOHIDDevice, _ key: String) -> CFTypeRef? {
     IOHIDDeviceGetProperty(device, key as CFString)
@@ -38,31 +37,15 @@ private func stringProperty(_ device: IOHIDDevice, _ key: String) -> String? {
 
 /// Enumerate every Spotlight HID collection, in a stable order.
 func enumerateSpotlightInterfaces() throws -> [HIDInterfaceInfo] {
-    let manager = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
-    IOHIDManagerSetDeviceMatching(manager, [kIOHIDVendorIDKey: LOGITECH_VENDOR] as CFDictionary)
-    retainedManagers.append(manager)
-    let runLoop = CFRunLoopGetCurrent()!
-    IOHIDManagerScheduleWithRunLoop(manager, runLoop, CFRunLoopMode.defaultMode.rawValue)
-
-    // Device matching arrives on the run loop; wait for the collection list to
-    // stop growing, but never hang when nothing is connected.
-    let deadline = Date().addingTimeInterval(1.5)
-    var previous = 0
-    var stable = 0
-    var emptySamples = 0
-    var sawAny = false
-    while Date() < deadline {
-        CFRunLoopRunInMode(CFRunLoopMode.defaultMode, 0.05, false)
-        let count = IOHIDManagerCopyDevices(manager).map { CFSetGetCount($0) } ?? 0
-        if count > 0 {
-            sawAny = true
-            stable = count == previous ? stable + 1 : 0
-            if stable >= 2 { break }
-        } else if !sawAny {
-            emptySamples += 1
-            if emptySamples >= 10 { break }
-        }
-        previous = count
+    precondition(Thread.isMainThread, "HID enumeration requires the main thread")
+    let manager: IOHIDManager
+    if let existing = spotlightManager {
+        manager = existing
+    } else {
+        manager = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
+        IOHIDManagerSetDeviceMatching(manager, [kIOHIDVendorIDKey: LOGITECH_VENDOR] as CFDictionary)
+        IOHIDManagerScheduleWithRunLoop(manager, CFRunLoopGetMain(), CFRunLoopMode.defaultMode.rawValue)
+        spotlightManager = manager
     }
 
     var interfaces: [HIDInterfaceInfo] = []
@@ -113,19 +96,79 @@ private let hidInputReportCallback: IOHIDReportCallback = { context, _, _, _, re
     session.receive(reportId: reportId, report: report, count: Int(reportLength))
 }
 
+private let hidRemovalCallback: IOHIDCallback = { context, _, _ in
+    guard let context else { return }
+    Unmanaged<HIDDeviceSession>.fromOpaque(context).takeUnretainedValue().removed()
+}
+
+protocol RemoteDeviceSession: AnyObject {
+    func readReport(_ milliseconds: Int) throws -> [UInt8]?
+    func write(_ bytes: [UInt8]) throws
+    func checkTransaction() throws
+    func close()
+}
+
+/// Overflow ends the stream instead of silently dropping a button transition.
+final class HIDReportQueue {
+    static let capacity = 256
+    private let condition = NSCondition()
+    private var pending: [[UInt8]] = []
+    private var failure: String?
+
+    func receive(_ bytes: [UInt8]) {
+        condition.lock()
+        defer { condition.unlock() }
+        guard failure == nil else { return }
+        if pending.count == Self.capacity {
+            endLocked("遥控器输入队列溢出，请重新连接。")
+        } else {
+            pending.append(bytes)
+            condition.signal()
+        }
+    }
+
+    func end(_ reason: String) {
+        condition.lock()
+        if failure == nil { endLocked(reason) }
+        condition.unlock()
+    }
+
+    private func endLocked(_ reason: String) {
+        failure = reason
+        pending.removeAll()
+        condition.broadcast()
+    }
+
+    func check() throws {
+        condition.lock()
+        defer { condition.unlock() }
+        if let failure { throw MessageError(failure) }
+    }
+
+    func read(_ milliseconds: Int) throws -> [UInt8]? {
+        condition.lock()
+        defer { condition.unlock() }
+        let deadline = Date().addingTimeInterval(Double(max(milliseconds, 1)) / 1000)
+        while pending.isEmpty && failure == nil {
+            if !condition.wait(until: deadline) { break }
+        }
+        if let failure { throw MessageError(failure) }
+        return pending.isEmpty ? nil : pending.removeFirst()
+    }
+}
+
 /// One open Spotlight interface. Reports are delivered by a dedicated thread's
 /// run loop, exactly as IOKit requires; reads are served from a condition-guarded
 /// queue so the HID++ transport can stay synchronous.
-final class HIDDeviceSession {
+final class HIDDeviceSession: RemoteDeviceSession {
     let device: IOHIDDevice
     private let bufferSize: Int
     private let reportBuffer: UnsafeMutablePointer<UInt8>
     private let condition = NSCondition()
-    private var pending: [[UInt8]] = []
+    private let reports = HIDReportQueue()
     private var closed = false
     private var runLoop: CFRunLoop?
     private var threadFinished = false
-    private var thread: Thread?
     /// Learned once per interface: whether IOHIDDeviceSetReport wants the report
     /// ID byte in the buffer (the documented form) or stripped from it.
     private var payloadOmitsReportId: Bool?
@@ -153,7 +196,6 @@ final class HIDDeviceSession {
             self?.runInputLoop()
         }
         worker.name = "orange-beam HID input"
-        self.thread = worker
         worker.start()
 
         condition.lock()
@@ -184,13 +226,18 @@ final class HIDDeviceSession {
             hidInputReportCallback,
             Unmanaged.passUnretained(self).toOpaque()
         )
+        IOHIDDeviceRegisterRemovalCallback(device, hidRemovalCallback, Unmanaged.passUnretained(self).toOpaque())
         IOHIDDeviceScheduleWithRunLoop(device, loop, CFRunLoopMode.defaultMode.rawValue)
         condition.lock()
         runLoop = loop
+        let shouldRun = !closed
         condition.broadcast()
         condition.unlock()
 
-        CFRunLoopRun()
+        if shouldRun { CFRunLoopRun() }
+
+        reports.end("遥控器输入已关闭。")
+        IOHIDDeviceRegisterRemovalCallback(device, nil, nil)
 
         IOHIDDeviceRegisterInputReportCallback(
             device,
@@ -219,27 +266,32 @@ final class HIDDeviceSession {
             bytes = [UInt8](repeating: 0, count: count)
             for index in 0..<count { bytes[index] = report[index] }
         }
-        condition.lock()
-        if !closed { pending.append(bytes) }
-        condition.broadcast()
-        condition.unlock()
+        reports.receive(bytes)
     }
 
-    /// Wait up to milliseconds for one raw report; nil means the wait expired.
+    func removed() {
+        reports.end("遥控器已断开。")
+        if let loop = CFRunLoopGetCurrent() { CFRunLoopStop(loop) }
+    }
+
+    func readReport(_ milliseconds: Int) throws -> [UInt8]? {
+        try reports.read(milliseconds)
+    }
+
+    /// Compatibility for the finite diagnostic reads.
     func readTimeout(_ milliseconds: Int) -> [UInt8]? {
-        condition.lock()
-        defer { condition.unlock() }
-        let deadline = Date().addingTimeInterval(Double(max(milliseconds, 1)) / 1000.0)
-        while pending.isEmpty && !closed {
-            if !condition.wait(until: deadline) { break }
-        }
-        guard !pending.isEmpty else { return nil }
-        return pending.removeFirst()
+        try? readReport(milliseconds)
+    }
+
+    func checkTransaction() throws {
+        try reports.check()
+        try ensureInputAvailable()
     }
 
     /// Write one raw report. HID++ reports always carry report ID 0x11, which is
     /// both the IOHIDDeviceSetReport reportID and the first buffer byte.
     func write(_ bytes: [UInt8]) throws {
+        try reports.check()
         guard let first = bytes.first else {
             throw MessageError("Incomplete HID write: empty report")
         }
@@ -281,16 +333,17 @@ final class HIDDeviceSession {
             return
         }
         closed = true
-        let loop = runLoop
+        let loop = threadFinished ? nil : runLoop
         condition.broadcast()
         condition.unlock()
 
-        if let loop { CFRunLoopStop(loop) }
-        condition.lock()
-        let deadline = Date().addingTimeInterval(2.0)
-        while !threadFinished && Date() < deadline {
-            condition.wait(until: min(deadline, Date().addingTimeInterval(0.02)))
+        reports.end("遥控器输入已关闭。")
+        if let loop {
+            CFRunLoopPerformBlock(loop, CFRunLoopMode.defaultMode.rawValue) { CFRunLoopStop(loop) }
+            CFRunLoopWakeUp(loop)
         }
+        condition.lock()
+        while !threadFinished { condition.wait() }
         condition.unlock()
 
         IOHIDDeviceClose(device, IOOptionBits(kIOHIDOptionsTypeNone))
@@ -310,24 +363,25 @@ private func hexByte(_ value: UInt8) -> String {
 }
 
 /// Send one request and wait for its reply, dropping unrelated traffic.
-func transact(_ session: HIDDeviceSession, request: Report) throws -> Report {
+func transact(_ session: RemoteDeviceSession, request: Report) throws -> Report {
     try transactObserving(session, request: request) { _ in }
 }
 
 /// Like transact, but hands every other HID++ report read while waiting to
 /// `other`, so button notifications are not lost during a live session.
 func transactObserving(
-    _ session: HIDDeviceSession,
+    _ session: RemoteDeviceSession,
     request: Report,
+    raw: ([UInt8]) -> Void = { _ in },
     other: (Report) -> Void
 ) throws -> Report {
-    try ensureInputAvailable()
+    try session.checkTransaction()
     // A single request is outstanding. A hard deadline still applies if input is busy.
     let deadline = Date().addingTimeInterval(1.2)
     let bytes = request.bytes
     try session.write(bytes)
     while true {
-        try ensureInputAvailable()
+        try session.checkTransaction()
         let remaining = deadline.timeIntervalSinceNow
         if remaining <= 0 {
             throw MessageError(
@@ -335,7 +389,8 @@ func transactObserving(
             )
         }
         let timeout = min(max(Int((remaining * 1000).rounded(.up)), 1), 100)
-        guard let data = session.readTimeout(timeout) else { continue }
+        guard let data = try session.readReport(timeout) else { continue }
+        raw(data)
         guard let report = try? Report.parse(data) else { continue }
         switch report.responseTo(request) {
         case .reply:
@@ -350,7 +405,7 @@ func transactObserving(
 }
 
 /// Resolve a feature code through ROOT; nil means the device does not support it.
-func resolveFeature(_ session: HIDDeviceSession, index: UInt8, code: UInt16) throws -> UInt8? {
+func resolveFeature(_ session: RemoteDeviceSession, index: UInt8, code: UInt16) throws -> UInt8? {
     let request = featureRequest(device: index, code: code)
     let reply = try transact(session, request: request)
     return try featureIndex(reply: reply, request: request)
