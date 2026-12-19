@@ -148,7 +148,7 @@ final class ControlPanel: NSObject {
         }
 
         speedSegment = NSSegmentedControl(
-            labels: ["保持原值", "25%", "50%", "75%", "100%", "自定义"],
+            labels: ["25%", "50%", "75%", "原速 100%", "自定义"],
             trackingMode: .selectOne,
             target: nil,
             action: nil
@@ -599,36 +599,28 @@ final class ControlPanel: NSObject {
         updateStatusLabel.toolTip = text
     }
 
-    func setPointerReadback(_ text: String) {
-        speedReadbackLabel.toolTip = text
-        // The controller supplies raw hexadecimal readings in its diagnostic string.
-        let readings = text.matches(of: #/\(([0-9a-fA-F]{4})\)/#).compactMap {
-            UInt16($0.output.1, radix: 16)
+    func setPointerReadback(_ detail: String, actual: UInt16? = nil, original: UInt16? = nil) {
+        speedReadbackLabel.toolTip = detail
+        guard let actual, let original, original > 0 else {
+            setField(speedReadbackLabel, detail)
+            return
         }
-        if text.hasPrefix("硬件原值："), readings.count == 1 {
-            setField(speedReadbackLabel, "当前速度：100%（设备原值）")
-        } else if text.hasPrefix("硬件读回："), readings.count == 2, readings[1] > 0 {
-            let percent = Int((Double(readings[0]) / Double(readings[1]) * 100).rounded())
-            setField(speedReadbackLabel, "当前速度：\(percent)% · 断开后恢复 100%")
-        } else {
-            setField(speedReadbackLabel, text)
-        }
+        let percent = Int((Double(actual) / Double(original) * 100).rounded())
+        setField(speedReadbackLabel, actual == original ? "当前速度：100%（设备原值）" : "当前速度：\(percent)% · 断开后恢复 100%")
     }
 
-    func setCountdown(active: Bool, minutes: UInt32, remaining: UInt32?) {
-        setButtonTitle(countdownButton, active ? "显示倒计时" : "打开倒计时")
-        if active {
-            if let remaining {
-                setField(
-                    countdownValueLabel,
-                    String(format: "剩余 %02d:%02d", Int(remaining) / 60, Int(remaining) % 60)
-                )
-            } else {
-                setField(countdownValueLabel, "设置中：\(minutes) 分钟")
-            }
-        } else {
-            setField(countdownValueLabel, "")
+    func setCountdown(_ state: Countdown, now: Double) {
+        setButtonTitle(countdownButton, state == .idle ? "打开倒计时" : "显示倒计时")
+        let label: String
+        switch state {
+        case .idle: label = ""
+        case let .setup(minutes, _): label = "设置中 · \(minutes) 分钟"
+        case .running: label = "剩余 " + CountdownLook.digits(state.remaining(now) ?? 0)
+        case .paused: label = "暂停 " + CountdownLook.digits(state.remaining(now) ?? 0)
+        case .overtime: label = "超时 " + CountdownLook.digits(state.overtime(now) ?? 0)
+        case .finished: label = "时间到"
         }
+        setField(countdownValueLabel, label)
     }
 
     /// Timer fields are authoritative while the panel is open, as in the
@@ -675,7 +667,7 @@ final class ControlPanel: NSObject {
 
     @objc private func speedSegmentChanged(_ sender: NSSegmentedControl) {
         let index = sender.selectedSegment
-        if index == 5 {
+        if index == Self.speedChoices.count {
             let percent = sliderPercent(speedSlider.doubleValue)
             speedSlider.doubleValue = Double(percent)
             customPercent = percent
@@ -695,8 +687,8 @@ final class ControlPanel: NSObject {
             sender.doubleValue = Double(percent)
         }
         customPercent = percent
-        if speedSegment.selectedSegment != 5 {
-            speedSegment.selectedSegment = 5
+        if speedSegment.selectedSegment != Self.speedChoices.count {
+            speedSegment.selectedSegment = Self.speedChoices.count
         }
         updateSpeedValue(percent)
         // Dragging is continuous; only the settled value reaches the device.
@@ -767,26 +759,14 @@ final class ControlPanel: NSObject {
         }
     }
 
+    private static let speedChoices: [PointerSpeedPreset] = [.slow25, .half50, .medium75, .default]
+
     private static func segmentIndex(for preset: PointerSpeedPreset) -> Int {
-        switch preset {
-        case .default: return 0
-        case .slow25: return 1
-        case .half50: return 2
-        case .medium75: return 3
-        case .full100: return 4
-        case .custom: return 5
-        }
+        speedChoices.firstIndex(of: preset == .full100 ? .default : preset) ?? speedChoices.count
     }
 
     private static func preset(forSegment index: Int, customPercent: Int) -> PointerSpeedPreset {
-        switch index {
-        case 0: return .default
-        case 1: return .slow25
-        case 2: return .half50
-        case 3: return .medium75
-        case 4: return .full100
-        default: return .custom(clampSpeedPercent(customPercent))
-        }
+        speedChoices.indices.contains(index) ? speedChoices[index] : .custom(clampSpeedPercent(customPercent))
     }
 }
 

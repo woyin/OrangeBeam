@@ -243,9 +243,9 @@ private func qaTabs() throws {
         panel.setMessage(connected ? String(repeating: "连接诊断：遥控器已就绪。", count: 18) : "")
         let readback = ["连接遥控器后生效", "硬件读回：12.00x (0c00) · 退出恢复 24.00x (1800)",
                         "硬件原值：24.00x (1800)"][scenario]
-        panel.setPointerReadback(readback)
+        panel.setPointerReadback(readback, actual: [nil, 0x0c00, 0x1800][scenario], original: connected ? 0x1800 : nil)
         panel.setElapsed(seconds: connected ? 359_999 : nil, running: connected)
-        panel.setCountdown(active: connected, minutes: UInt32.max, remaining: scenario == 2 ? UInt32.max : nil)
+        panel.setCountdown([Countdown.idle, .paused(seconds: 5999), .overtime(since: 0)][scenario], now: 36001)
         let permissions = [[false, false, false], [true, false, true], [true, true, true]][scenario]
         panel.setPermissions(permissions)
         panel.setUpdateStatus(connected ? String(repeating: "更新检查失败，请稍后重试。", count: 18) : "当前已是最新版本")
@@ -264,7 +264,7 @@ private func qaTabs() throws {
             if index == 1 {
                 let expectedReadback = ["连接遥控器后生效", "当前速度：50% · 断开后恢复 100%", "当前速度：100%（设备原值）"][scenario]
                 guard let segment = pageControls.compactMap({ $0 as? NSSegmentedControl }).first,
-                      segment.selectedSegment == [0, 4, 5][scenario],
+                      segment.selectedSegment == [3, 3, 4][scenario],
                       labels.contains("\(custom)%"),
                       pageControls.contains(where: { ($0 as? NSTextField)?.stringValue == expectedReadback && $0.toolTip == readback }) else {
                     throw MessageError("Pointer speed preset, custom percentage or readback mismatch")

@@ -529,22 +529,8 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
         let elapsed = talkTimer.elapsed(now)
         panel.setElapsed(seconds: elapsed, running: elapsed != nil)
         panel.setUpdateStatus(updateStatusLine())
-        panel.setPointerReadback(pointerReadbackText())
-
-        var countdownActive = true
-        var minutes = settings.countdownMinutes
-        var remaining: UInt32?
-        switch countdown {
-        case .idle:
-            countdownActive = false
-        case let .setup(setupMinutes, _):
-            minutes = setupMinutes
-        case .running, .paused:
-            remaining = countdown.remaining(now)
-        case .overtime, .finished:
-            remaining = 0
-        }
-        panel.setCountdown(active: countdownActive, minutes: minutes, remaining: remaining)
+        panel.setPointerReadback(pointerReadbackText(), actual: pointerSpeedActual, original: pointerSpeedOriginal)
+        panel.setCountdown(countdown, now: now)
         if permissions {
             panel.setPermissions((0..<panelPermissions.count).map { permissionGranted(slot: $0) })
         }
