@@ -203,80 +203,33 @@ public final class TemporaryPointerSpeed {
             originalRaw: original,
             targetRaw: targetRaw
         )
-        if targetRaw == original {
-            return lease
-        }
-        lease.armed = true
-        var failure: Error?
-        do {
-            try lease.write(targetRaw: targetRaw, softwareId: softwareId, transact: transact)
-            let readback = try lease.readBack(softwareId: softwareId, transact: transact)
-            lease.actualRaw = readback
-            lease.targetRaw = targetRaw
-        } catch let error {
-            failure = error
-        }
-        if let error = failure {
-            var rollback: Error?
-            do {
-                try lease.write(targetRaw: original, softwareId: 0x0b, transact: transact)
-                _ = try lease.readBack(softwareId: 0x0b, transact: transact)
-                lease.armed = false
-                lease.actualRaw = original
-                lease.targetRaw = original
-            } catch let rollbackError {
-                rollback = rollbackError
-            }
-            if let rollback = rollback {
-                throw MessageError("\(errorMessage(error)); RESTORE FAILED: \(errorMessage(rollback))")
-            }
-            throw MessageError("\(errorMessage(error)); original pointer speed \(hex4(original)) restored and verified")
-        }
+        try lease.update(transact: transact, targetRaw: targetRaw)
         return lease
     }
 
-    /// Switches to another percentage, or to another raw value, while the same
-    /// lease is alive. Switching back to the original value restores the device.
+    /// A failed write can still have reached the device. Keep the lease armed
+    /// until an independent read confirms restoration of the original value.
     public func update(transact: Transport, targetRaw: UInt16) throws {
-        if targetRaw == actualRaw {
-            self.targetRaw = targetRaw
-            return
-        }
         if targetRaw == originalRaw {
             try finish(transact: transact)
             return
         }
-        let previousTarget = self.targetRaw
-        let previousActual = actualRaw
-        let wasArmed = armed
+        if targetRaw == actualRaw {
+            self.targetRaw = targetRaw
+            return
+        }
         armed = true
-        var failure: Error?
         do {
             try write(targetRaw: targetRaw, softwareId: softwareId, transact: transact)
-            let readback = try readBack(softwareId: softwareId, transact: transact)
-            actualRaw = readback
+            actualRaw = try readBack(softwareId: softwareId, transact: transact)
             self.targetRaw = targetRaw
-        } catch let error {
-            failure = error
-        }
-        if let error = failure {
-            self.targetRaw = previousTarget
-            actualRaw = previousActual
-            armed = wasArmed
-            var rollback: Error?
+        } catch let failure {
             do {
-                try write(targetRaw: originalRaw, softwareId: 0x0b, transact: transact)
-                _ = try readBack(softwareId: 0x0b, transact: transact)
-                armed = false
-                actualRaw = originalRaw
-                self.targetRaw = originalRaw
-            } catch let rollbackError {
-                rollback = rollbackError
+                try finish(transact: transact)
+            } catch {
+                throw MessageError("\(errorMessage(failure)); RESTORE FAILED: \(errorMessage(error))")
             }
-            if let rollback = rollback {
-                throw MessageError("\(errorMessage(error)); RESTORE FAILED: \(errorMessage(rollback))")
-            }
-            throw MessageError("\(errorMessage(error)); original pointer speed \(hex4(originalRaw)) restored and verified")
+            throw MessageError("\(errorMessage(failure)); original pointer speed \(hex4(originalRaw)) restored and verified")
         }
     }
 
@@ -289,16 +242,16 @@ public final class TemporaryPointerSpeed {
     /// twice; only the first call writes.
     public func finish(transact: Transport) throws {
         guard armed else { return }
-        armed = false
         // A different software ID keeps a delayed write reply from matching cleanup.
         try write(targetRaw: originalRaw, softwareId: 0x0b, transact: transact)
         let readback = try readBack(softwareId: 0x0b, transact: transact)
+        actualRaw = readback
         if readback != originalRaw {
             throw MessageError(
                 "Pointer speed restoration readback differs: original=\(hex4(originalRaw)), actual=\(hex4(readback)); unrelated settings were not overwritten"
             )
         }
-        actualRaw = readback
+        armed = false
         targetRaw = originalRaw
     }
 

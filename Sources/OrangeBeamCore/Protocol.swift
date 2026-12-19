@@ -42,7 +42,6 @@ public struct MessageError: Error, Equatable, CustomStringConvertible {
 /// Message of any thrown value, for composing combined error texts.
 public func errorMessage(_ error: Error) -> String {
     if let message = error as? MessageError { return message.message }
-    if let described = error as? CustomStringConvertible { return described.description }
     return "\(error)"
 }
 

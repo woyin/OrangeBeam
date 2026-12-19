@@ -5,7 +5,7 @@ private var passedTests = 0
 private var passedAssertions = 0
 private var failedTests = 0
 
-private func check(_ condition: @autoclosure () -> Bool, _ message: String = "", file: String = #fileID, line: Int = #line) {
+func check(_ condition: @autoclosure () -> Bool, _ message: String = "", file: String = #fileID, line: Int = #line) {
     if condition() {
         passedAssertions += 1
     } else {
@@ -14,7 +14,7 @@ private func check(_ condition: @autoclosure () -> Bool, _ message: String = "",
     }
 }
 
-private func checkEqual<T: Equatable>(_ a: T, _ b: T, _ message: String = "", file: String = #fileID, line: Int = #line) {
+func checkEqual<T: Equatable>(_ a: T, _ b: T, _ message: String = "", file: String = #fileID, line: Int = #line) {
     if a == b {
         passedAssertions += 1
     } else {
@@ -23,7 +23,7 @@ private func checkEqual<T: Equatable>(_ a: T, _ b: T, _ message: String = "", fi
     }
 }
 
-private func runTest(_ name: String, _ body: () throws -> Void) {
+func runTest(_ name: String, _ body: () throws -> Void) {
     let before = failedTests
     do {
         try body()
@@ -264,6 +264,8 @@ runTest("instance_lock_and_signals") {
     let sig = try StopSignals.install()
     checkEqual(sig.received(), 0)
 }
+
+runSpeedRecoveryTests()
 
 print("OrangeBeamCoreTests: \(passedTests) passed, \(failedTests) failed (\(passedAssertions) assertions)")
 exit(failedTests == 0 ? 0 : 1)
