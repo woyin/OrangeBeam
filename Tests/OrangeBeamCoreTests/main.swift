@@ -265,6 +265,7 @@ runTest("instance_lock_and_signals") {
     checkEqual(sig.received(), 0)
 }
 
+runRegressionTests()
 runSpeedRecoveryTests()
 runClockTests()
 
