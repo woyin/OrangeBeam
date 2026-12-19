@@ -213,7 +213,7 @@ func parseArguments(_ args: [String]) throws -> Command {
     case "test-speed":
         guard (3...5).contains(args.count) else { throw invalidArguments() }
         let device = try parseDevice(args[1])
-        guard let percent = Int(args[2]) else {
+        guard let percent = Int(args[2]), (MIN_SPEED_PERCENT...MAX_SPEED_PERCENT).contains(percent) else {
             throw MessageError("PERCENT must be 10..150")
         }
         let seconds = args.count >= 4 ? try parseSeconds(args[3]) : 10
@@ -250,6 +250,18 @@ func execute(_ command: Command) throws {
     if command.device != nil {
         try ensureInputAvailable()
     }
+    // Diagnostic writes and the app must not lease the same settings concurrently.
+    var lock: InstanceLock?
+    switch command {
+    case .testSpeed, .watchTop, .watchControls, .watchPageKeys, .recoverTop, .recoverControls:
+        guard let directory = AppStorage.supportDir("Orange Beam"),
+              let acquired = try InstanceLock.acquire(directory.appendingPathComponent("instance.lock")) else {
+            throw MessageError("Quit Orange Beam and any active configuration diagnostic before changing device settings.")
+        }
+        lock = acquired
+    default: break
+    }
+    defer { lock?.release() }
     let interfaces = try enumerateSpotlightInterfaces()
     if command == .list {
         list(interfaces)

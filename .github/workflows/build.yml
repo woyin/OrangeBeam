@@ -32,6 +32,8 @@ jobs:
         run: |
           codesign --verify --deep --strict "$RUNNER_TEMP/dist/Orange Beam.app"
           plutil -lint "$RUNNER_TEMP/dist/Orange Beam.app/Contents/Info.plist"
+      - name: CLI argument checks
+        run: sh scripts/check-cli.sh "$RUNNER_TEMP/dist/Orange Beam.app/Contents/MacOS/orange-beam"
       - name: Zip
         run: ditto -c -k --keepParent "$RUNNER_TEMP/dist/Orange Beam.app" Orange-Beam-macos-arm64.zip
       - uses: actions/upload-artifact@v7
