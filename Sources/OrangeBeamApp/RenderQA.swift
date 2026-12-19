@@ -296,6 +296,20 @@ private func qaTabs() throws {
     print("PASS four native settings pages: 12 AppKit renders, connection header, speed readback and permission states within bounds")
 }
 
+private func qaApplicationEdges() throws {
+    let data = Data(#"[{"tag_name":"draft","html_url":"a","draft":true},{"tag_name":"missing"},{"tag_name":"v1","html_url":"b"}]"#.utf8)
+    let releases = try UpdateChecker.parseReleases(data)
+    let bounds = tileBounds(extent: CGRect(x: 10, y: 20, width: 1920, height: 1080), center: .zero, radius: 60, zoom: 2, scale: 2)
+    guard releases.count == 1, releases.first?.tag == "v1",
+          let bounds, bounds.pixelRect == CGRect(x: 10, y: 20, width: 316, height: 316),
+          bounds.pointRect == CGRect(x: 0, y: 0, width: 158, height: 158),
+          rectContains(outer: bounds.pointRect, inner: .zero),
+          !rectContains(outer: bounds.pointRect, inner: bounds.pointRect.offsetBy(dx: 1, dy: 0)) else {
+        throw MessageError("Unexpected release filtering or magnifier tile bounds")
+    }
+    print("PASS release filtering and magnifier edge/cache bounds")
+}
+
 private func qaCountdown(directory: URL) throws {
     let countdown = CountdownOverlay(rememberFrame: false)
     defer { countdown.retire() }
@@ -304,6 +318,27 @@ private func qaCountdown(directory: URL) throws {
           panel.styleMask.contains([.titled, .closable, .resizable]) else {
         throw MessageError("Countdown needs an interactive, movable window")
     }
+    let normal = panel.frame
+    panel.setContentSize(panel.contentMinSize)
+    countdown.open(minutes: 5, seconds: 150)
+    guard countdown.input.stringValue == "02:30", let surface = panel.contentView else { throw MessageError("Clock duration not restored") }
+    func inspectClock() throws {
+        panel.layoutIfNeeded()
+        guard let footer = surface.subviews.first(where: { $0 is NSStackView }),
+              surface.bounds.contains(footer.frame), surface.bounds.contains(countdown.time.frame),
+              !footer.frame.intersects(countdown.time.frame) else {
+            throw MessageError("Clock layout at minimum size: \(surface.subviews.map { $0.frame })")
+        }
+    }
+    try inspectClock()
+    countdown.render(.paused(seconds: 150))
+    try inspectClock()
+    countdown.render(.overtime(seconds: 60))
+    try inspectClock()
+    guard countdown.time.stringValue == "+01:00" else { throw MessageError("Invalid overtime display") }
+    countdown.hide()
+    panel.setFrame(normal, display: false)
+    print("PASS minimum clock size, restored duration, pause and overtime")
     var requested: UInt32?
     countdown.onStart = { requested = $0 }
     countdown.open(minutes: 5)
@@ -545,6 +580,7 @@ func runRenderFixtures(directory: URL) throws {
     }
 
     try qaMagnifyTile(background: background, bounds: bounds)
+    try qaApplicationEdges()
     try qaTabs()
     try qaCountdown(directory: directory)
     NSGraphicsContext.current = nil

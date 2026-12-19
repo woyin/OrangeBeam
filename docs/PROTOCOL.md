@@ -1,5 +1,7 @@
 # Protocol research
 
+> 本文记录早期版本。Swift 版的使用方式和验证命令见 [README](../README.md)，历史实机结果只适用于当时的版本。
+
 Research date: 2026-09-21. This document separates implementation evidence from
 hardware verification. Initial research preceded hardware access; see
 VALIDATION.md for subsequent Bluetooth query results.
