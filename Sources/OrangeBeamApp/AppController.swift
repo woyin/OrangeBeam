@@ -41,7 +41,8 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
 
     // MARK: Stored state
 
-    private let start = Date()
+    private let start = ContinuousClock.now
+    private var stoppingRemote = false
     private let initialDemo: (effect: Effect, seconds: UInt64)?
     private var settings: Settings
     private var presentation: Presentation
@@ -90,7 +91,7 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
     private var updateFailure: String?
     private var updateDueAt = Date().addingTimeInterval(30)
     private var updateInFlight = false
-    private var exitAfter: Date?
+    private var exitAfter: Double?
     private var closing = false
     private var stopSignals: StopSignals?
     private var instanceLock: InstanceLock?
@@ -102,10 +103,10 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
     static func run(demo: (effect: Effect, seconds: UInt64)?) throws {
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
-        migrateSupportDir()
+        AppStorage.migrateSupportDir()
         var lock: InstanceLock?
         if demo == nil {
-            guard let dir = supportDir("Orange Beam") else {
+            guard let dir = AppStorage.supportDir("Orange Beam") else {
                 throw MessageError("HOME is not set")
             }
             guard let acquired = try InstanceLock.acquire(
@@ -135,7 +136,7 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
 
     private init(demo: (effect: Effect, seconds: UInt64)?) {
         self.initialDemo = demo
-        let loaded = AppController.loadSettings()
+        let loaded = AppStorage.loadSettings()
         self.settings = loaded
         var state = Presentation()
         state.radius = loaded.radius
@@ -143,7 +144,7 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
         state.zoom = loaded.zoom
         self.presentation = state
         self.captureAllowed = hasScreenCapturePermission()
-        self.unrestored = AppController.loadUnrestored()
+        self.unrestored = AppStorage.loadUnrestored()
         super.init()
     }
 
@@ -170,7 +171,7 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
         if let demo = initialDemo {
             presentation.effect = demo.effect
             presentation.preview(now, seconds: Double(demo.seconds))
-            exitAfter = start.addingTimeInterval(Double(demo.seconds))
+            exitAfter = now + Double(demo.seconds)
             refreshMenu()
         } else {
             showControls()
@@ -178,6 +179,16 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
         }
         installTimer(fast: false)
         tick()
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard stoppingRemote || remote != nil else { return .terminateNow }
+        closing = true
+        frameTimer?.invalidate()
+        stopDisplayLink()
+        cursor.setHidden(false)
+        stopRemote()
+        return .terminateLater
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -194,7 +205,6 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
             }
         }
         countdownOverlay.retire()
-        _ = stopRemote()
         toast?.panel.orderOut(nil)
         instanceLock?.release()
     }
@@ -202,7 +212,8 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
     // MARK: Clock
 
     private var now: Double {
-        Date().timeIntervalSince(start)
+        let elapsed = start.duration(to: .now).components
+        return Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18
     }
 
     private func scheduleReconnect(_ delay: Double) {
@@ -284,8 +295,9 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
     /// overlays and the hot-key Escape registration.
 
     private func tick() {
+        guard !closing else { return }
         let now = self.now
-        if (stopSignals?.received() ?? 0) != 0 || (exitAfter.map { Date() >= $0 } ?? false) {
+        if (stopSignals?.received() ?? 0) != 0 || (exitAfter.map { now >= $0 } ?? false) {
             NSApplication.shared.terminate(nil)
             return
         }
@@ -545,7 +557,8 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
         case .reconnecting:
             return (.systemOrange, "遥控器连接中断，正在自动重连…")
         case .waiting:
-            return (.systemOrange, "未找到遥控器，自动重试中")
+            if stoppingRemote { return (.systemOrange, "正在断开遥控器…") }
+            return autoReconnect ? (.systemOrange, "未找到遥控器，自动重试中") : (.secondaryLabelColor, "已断开遥控器")
         }
     }
 
@@ -583,7 +596,7 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
     // MARK: Remote
 
     private func startRemote() {
-        guard remote == nil, !closing else { return }
+        guard remote == nil, !closing, !stoppingRemote else { return }
         remoteEpoch &+= 1
         let epoch = remoteEpoch
         do {
@@ -609,30 +622,42 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
         }
     }
 
-    /// Joins the worker and keeps any controls it could not restore, so the next
-    /// session can recognise and adopt its own leftover diversion.
-    @discardableResult
-    private func stopRemote() -> RemoteOutcome? {
+    /// Invalidate late events before handing exclusive ownership to the cleanup queue.
+    private func stopRemote() {
+        guard let worker = remote, !stoppingRemote else { return }
+        stoppingRemote = true
         remoteEpoch &+= 1
-        presentation.setRemoteHeld(false)
-        guard let worker = remote else { return nil }
         remote = nil
-        let outcome = worker.stop()
-        if !outcome.unrestored.isEmpty {
-            let list = outcome.unrestored
-                .map { "\(hex4($0.cid))=\(hex4($0.reporting.flags))/\(hex4($0.reporting.mappedTo))" }
-                .joined(separator: " ")
-            logStandardError("REMOTE UNRESTORED \(list)")
+        pageKeys = .native
+        presentation.setRemoteHeld(false)
+        setRemoteStatus(.waiting)
+        setMessage("正在断开遥控器并恢复设备设置…")
+        DispatchQueue.global(qos: .userInitiated).async {
+            let outcome = worker.stop()
+            DispatchQueue.main.async { [self] in
+                self.finishDisconnect(outcome)
+            }
         }
-        saveUnrestored(outcome.unrestored)
+    }
+
+    private func finishDisconnect(_ outcome: RemoteOutcome) {
+        stoppingRemote = false
         unrestored = outcome.unrestored
+        AppStorage.saveUnrestored(unrestored)
         if let error = outcome.error {
             logStandardError("REMOTE STOP ERROR: \(error)")
+            setMessage("遥控器断开，设备恢复情况请核对。\(error)")
+        } else if !unrestored.isEmpty {
+            setMessage("部分按键尚未恢复，已保留恢复记录。")
+        } else if !autoReconnect {
+            setMessage("遥控器已断开，设备清理完成。")
         }
-        pageKeys = .native
-        refreshPanel(permissions: false)
-        refreshMenu()
-        return outcome
+        if closing {
+            NSApplication.shared.reply(toApplicationShouldTerminate: true)
+            return
+        }
+        if autoReconnect { scheduleReconnect(2.0) }
+        setRemoteStatus(autoReconnect ? .reconnecting : .waiting)
     }
 
     private func setRemoteStatus(_ status: RemoteStatus) {
@@ -655,7 +680,7 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
             // The worker sends the complete record, including leftovers it
             // could not resolve. Keep it in memory too: the page-key takeover
             // appends to this list.
-            saveUnrestored(record)
+            AppStorage.saveUnrestored(record)
             unrestored = record
             pointerSpeedAvailable = nil
             pointerSpeedOriginal = nil
@@ -674,7 +699,7 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
             // Replace only the short page-key entries, so a forced quit during
             // setup is recoverable and no other control's original is dropped.
             mergeRecord(record: &unrestored, cids: SHORT_PAGE_KEYS, entries: pageRecord)
-            saveUnrestored(unrestored)
+            AppStorage.saveUnrestored(unrestored)
             switch outcome {
             case .diverted: pageKeys = .diverted
             case .refused: pageKeys = .refused
@@ -756,14 +781,7 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
             refreshPanel(permissions: false)
 
         case .disconnected:
-            // The worker restored every lease it still held.
-            pageKeys = .native
-            let outcome = stopRemote()
-            scheduleReconnect(2.0)
-            setRemoteStatus(.reconnecting)
-            if outcome?.error != nil {
-                setMessage("遥控器可能已休眠或超出范围；唤醒后会自动连上。")
-            }
+            stopRemote()
             tick()
         }
     }
@@ -1295,13 +1313,12 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
     // MARK: ControlPanelDelegate
 
     func panelConnectToggled() {
+        guard !stoppingRemote, !closing else { return }
         if remote != nil {
             // A manual disconnect must stick: without this the retry timer
             // would reconnect on the next frame.
             autoReconnect = false
-            _ = stopRemote()
-            setRemoteStatus(.waiting)
-            setMessage("已断开遥控器；按键设置已恢复。")
+            stopRemote()
         } else {
             autoReconnect = true
             startRemote()
@@ -1437,89 +1454,8 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
         updateDueAt = Date()
     }
 
-    // MARK: Persistence
-
-    /// Support directory with one override: ORANGE_BEAM_SUPPORT_DIR redirects
-    /// settings, the crash-recovery record and the instance lock, which keeps
-    /// offline checks and a portable copy from touching the installed app.
-    private static func supportDir(_ product: String) -> URL? {
-        if let override = ProcessInfo.processInfo.environment["ORANGE_BEAM_SUPPORT_DIR"],
-           !override.isEmpty {
-            return URL(fileURLWithPath: override, isDirectory: true)
-        }
-        return FileManager.default
-            .urls(for: .applicationSupportDirectory, in: .userDomainMask)
-            .first?
-            .appendingPathComponent(product, isDirectory: true)
-    }
-
-    private static var settingsURL: URL? {
-        supportDir("Orange Beam")?.appendingPathComponent("settings.conf")
-    }
-
-    private static var unrestoredURL: URL? {
-        supportDir("Orange Beam")?.appendingPathComponent("diverted-controls.txt")
-    }
-
-    /// Carry settings and leftover records over from the former product name.
-    private static func migrateSupportDir() {
-        guard let old = supportDir("Spotlight RS"),
-              let new = supportDir("Orange Beam")
-        else { return }
-        do {
-            if try migrateDir(old: old, new: new) {
-                logStandardError("SETTINGS migrated from \(old.path)")
-            }
-        } catch let error {
-            logStandardError("SETTINGS migration failed: \(errorMessage(error))")
-        }
-    }
-
-    private static func loadSettings() -> Settings {
-        guard let url = settingsURL,
-              let text = try? String(contentsOf: url, encoding: .utf8)
-        else { return Settings() }
-        return Settings.parse(text)
-    }
-
     private func saveSettings() {
-        guard let url = AppController.settingsURL else { return }
-        let text = settings.serialize()
-        do {
-            try FileManager.default.createDirectory(
-                at: url.deletingLastPathComponent(),
-                withIntermediateDirectories: true
-            )
-            try text.write(to: url, atomically: true, encoding: .utf8)
-        } catch let error {
-            setMessage("设置未能保存：\(errorMessage(error))")
-        }
-    }
-
-    private static func loadUnrestored() -> Unrestored {
-        guard let url = unrestoredURL,
-              let text = try? String(contentsOf: url, encoding: .utf8)
-        else { return [] }
-        return parseUnrestored(text)
-    }
-
-    private func saveUnrestored(_ items: Unrestored) {
-        guard let url = AppController.unrestoredURL else { return }
-        let manager = FileManager.default
-        do {
-            if items.isEmpty {
-                if manager.fileExists(atPath: url.path) {
-                    try manager.removeItem(at: url)
-                }
-            } else {
-                try manager.createDirectory(
-                    at: url.deletingLastPathComponent(),
-                    withIntermediateDirectories: true
-                )
-                try formatUnrestored(items).write(to: url, atomically: true, encoding: .utf8)
-            }
-        } catch let error {
-            logStandardError("REMOTE could not record diverted controls: \(errorMessage(error))")
-        }
+        do { try AppStorage.saveSettings(settings) }
+        catch { setMessage("设置未能保存：\(errorMessage(error))") }
     }
 }
