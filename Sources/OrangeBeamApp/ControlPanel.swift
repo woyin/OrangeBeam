@@ -3,8 +3,7 @@ import CoreGraphics
 import Foundation
 import OrangeBeamCore
 
-/// One row width keeps every section aligned; the window adds insets and a
-/// scroller gutter on top of it.
+/// One row width keeps every section aligned inside the native tab bezel.
 private let PANEL_CONTENT_WIDTH: CGFloat = 440.0
 private let PANEL_WINDOW_WIDTH: CGFloat = 528.0
 private let PANEL_TAB_HEIGHT: CGFloat = 390.0
@@ -62,8 +61,7 @@ private func panelHeading(_ text: String) -> NSTextField {
     return field
 }
 
-/// Native AppKit control panel: status first, then effects, pointer speed,
-/// buttons, timers, countdown, permissions and updates.
+/// Native AppKit control panel with persistent connection status and four settings pages.
 final class ControlPanel: NSObject {
     weak var delegate: ControlPanelDelegate?
     let window: NSWindow
@@ -103,14 +101,13 @@ final class ControlPanel: NSObject {
         let custom = clampSpeedPercent(settings.pointerSpeedCustom)
         self.customPercent = custom
 
-        let message = NSTextField(wrappingLabelWithString: "")
-        message.textColor = .secondaryLabelColor
-        message.font = NSFont.systemFont(ofSize: 12.0)
+        let message = panelSecondary("")
+        message.lineBreakMode = .byTruncatingTail
         message.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
             message.widthAnchor.constraint(equalToConstant: PANEL_CONTENT_WIDTH),
-            // Two lines reserved so longer messages never resize the window.
-            message.heightAnchor.constraint(equalToConstant: 32.0),
+            // Long diagnostics are available in full in the tooltip.
+            message.heightAnchor.constraint(equalToConstant: 20.0),
         ])
         messageLabel = message
 
@@ -151,7 +148,7 @@ final class ControlPanel: NSObject {
         }
 
         speedSegment = NSSegmentedControl(
-            labels: ["默认", "极慢 25%", "半速 50%", "中速 75%", "自定义"],
+            labels: ["保持原值", "25%", "50%", "75%", "100%", "自定义"],
             trackingMode: .selectOne,
             target: nil,
             action: nil
@@ -175,9 +172,10 @@ final class ControlPanel: NSObject {
         speedValueLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 12.0, weight: .regular)
         speedValueLabel.alignment = .right
         speedValueLabel.translatesAutoresizingMaskIntoConstraints = false
-        speedValueLabel.widthAnchor.constraint(equalToConstant: 120.0).isActive = true
+        speedValueLabel.widthAnchor.constraint(equalToConstant: 60.0).isActive = true
 
         speedReadbackLabel = panelSecondary("连接遥控器后生效")
+        speedReadbackLabel.lineBreakMode = .byTruncatingTail
         speedReadbackLabel.translatesAutoresizingMaskIntoConstraints = false
         speedReadbackLabel.widthAnchor.constraint(equalToConstant: PANEL_CONTENT_WIDTH).isActive = true
 
@@ -281,7 +279,7 @@ final class ControlPanel: NSObject {
         let stack = NSStackView(views: views)
         stack.orientation = .vertical
         stack.alignment = .leading
-        stack.spacing = 10.0
+        stack.spacing = 14.0
         stack.edgeInsets = NSEdgeInsets(top: 12.0, left: 12.0, bottom: 12.0, right: 12.0)
         stack.translatesAutoresizingMaskIntoConstraints = false
 
@@ -299,21 +297,21 @@ final class ControlPanel: NSObject {
         // Persistent header: status, active effect, connect toggle and message.
         statusText.lineBreakMode = .byTruncatingTail
         statusText.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        effectLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        statusText.translatesAutoresizingMaskIntoConstraints = false
+        statusText.widthAnchor.constraint(equalToConstant: 240.0).isActive = true
+        effectLabel.lineBreakMode = .byTruncatingTail
         connectButton.target = self
         connectButton.action = #selector(connectToggled(_:))
         connectButton.bezelStyle = .rounded
         connectButton.translatesAutoresizingMaskIntoConstraints = false
 
         let headerViews: [NSView] = [
-            row(
-                leading: [statusDot, statusText],
-                trailing: [effectLabel, connectButton]
-            ),
+            row(leading: [statusDot, statusText], trailing: [connectButton]),
+            row(leading: [effectLabel]),
             messageLabel,
         ]
 
-        // Tab 1: Effects & pointer speed.
+        // Tab 1: Presentation effects.
         var effectsViews: [NSView] = []
         effectsViews.append(panelHeading("特效"))
         effectSegment.target = self
@@ -338,10 +336,11 @@ final class ControlPanel: NSObject {
         shadeSlider.action = #selector(shadeChanged(_:))
         effectsViews.append(
             row(
-                leading: [caption("光圈半径"), radiusSlider],
-                trailing: [panelLabel("背景遮罩"), shadeSlider]
+                leading: [caption("光圈半径"), radiusSlider]
             )
         )
+
+        effectsViews.append(row(leading: [caption("背景遮罩"), shadeSlider]))
 
         let zoomIndex = ZOOM_LEVELS.firstIndex(of: settings.zoom) ?? 1
         zoomPopup.selectItem(at: zoomIndex)
@@ -354,26 +353,28 @@ final class ControlPanel: NSObject {
             )
         )
         effectsViews.append(separator())
+        effectsViews.append(panelSecondary("⌃⌥⌘H 随时立即隐藏，停留特效也可按 Esc 取消。"))
 
-        effectsViews.append(panelHeading("指针速度"))
+        // Tab 2: Remote controls and pointer speed.
+        var remoteViews: [NSView] = [panelHeading("指针速度")]
         speedSegment.target = self
         speedSegment.action = #selector(speedSegmentChanged(_:))
-        effectsViews.append(row(leading: [caption("速度挡位"), speedSegment]))
+        remoteViews.append(row(leading: [caption("速度挡位")]))
+        remoteViews.append(row(leading: [speedSegment]))
         speedSlider.target = self
         speedSlider.action = #selector(speedSliderChanged(_:))
-        effectsViews.append(row(leading: [caption("自定义"), speedSlider], trailing: [speedValueLabel]))
-        effectsViews.append(speedReadbackLabel)
-        effectsViews.append(
+        remoteViews.append(row(leading: [caption("自定义"), speedSlider, speedValueLabel]))
+        remoteViews.append(speedReadbackLabel)
+        remoteViews.append(
             row(
                 leading: [
-                    panelSecondary("10–150%，按设备原值计算；退出或断开时自动恢复原值。")
+                    panelSecondary("10–150%，按设备原值计算，退出或断开时恢复。")
                 ]
             )
         )
 
-        // Tab 2: Buttons, talk timers & classroom countdown.
-        var controlsViews: [NSView] = []
-        controlsViews.append(panelHeading("按键"))
+        remoteViews.append(separator())
+        remoteViews.append(panelHeading("遥控器按键"))
         let holdTitles = HoldAction.all.map { $0.label }
         let actions: [(String, HoldAction)] = [
             ("长按下一页", settings.nextHold),
@@ -386,10 +387,11 @@ final class ControlPanel: NSObject {
             control.translatesAutoresizingMaskIntoConstraints = false
             control.widthAnchor.constraint(equalToConstant: 220.0).isActive = true
             holdPopups.append(control)
-            controlsViews.append(row(leading: [caption(entry.0), control]))
+            remoteViews.append(row(leading: [caption(entry.0), control]))
         }
-        controlsViews.append(separator())
 
+        // Tab 3: Presentation timer and classroom countdown.
+        var controlsViews: [NSView] = []
         controlsViews.append(row(leading: [panelHeading("演讲计时")], trailing: [elapsedLabel]))
         for slot in 0..<MAX_TIMERS {
             let field = NSTextField(string: "")
@@ -425,7 +427,7 @@ final class ControlPanel: NSObject {
         countdownButton.action = #selector(openCountdown(_:))
         controlsViews.append(panelSecondary("可将窗口拖到投影屏，输入分钟或分:秒后按回车开始。"))
 
-        // Tab 3: Permissions, updates & shortcuts.
+        // Tab 4: Permissions, updates and about.
         var systemViews: [NSView] = []
         systemViews.append(panelHeading("权限"))
         for (slot, entry) in panelPermissions.enumerated() {
@@ -461,24 +463,18 @@ final class ControlPanel: NSObject {
         systemViews.append(updateStatusLabel)
         systemViews.append(separator())
 
-        systemViews.append(
-            row(
-                leading: [
-                    panelSecondary(
-                        "⌃⌥⌘H 随时立即隐藏；黑屏、画好的方框等停留时也可按 Esc 取消"
-                    )
-                ]
-            )
-        )
+        systemViews.append(panelHeading("关于"))
+        systemViews.append(panelLabel("\(orangeBeamAppName()) · \(orangeBeamVersion)"))
 
         let tabView = NSTabView()
         tabView.tabViewType = .topTabsBezelBorder
         tabView.translatesAutoresizingMaskIntoConstraints = false
 
         let tabSpecs: [(id: String, label: String, views: [NSView])] = [
-            ("effects", "特效与速度", effectsViews),
-            ("controls", "按键与计时", controlsViews),
-            ("system", "系统", systemViews),
+            ("effects", "演示特效", effectsViews),
+            ("remote", "遥控器", remoteViews),
+            ("timers", "计时", controlsViews),
+            ("system", "通用", systemViews),
         ]
         for spec in tabSpecs {
             let item = NSTabViewItem(identifier: spec.id)
@@ -556,6 +552,7 @@ final class ControlPanel: NSObject {
     func setStatus(color: NSColor, text: String) {
         statusDot.textColor = color
         setField(statusText, text)
+        statusText.toolTip = text
     }
 
     func setConnectButton(connected: Bool) {
@@ -573,6 +570,7 @@ final class ControlPanel: NSObject {
 
     func setMessage(_ text: String) {
         setField(messageLabel, text)
+        messageLabel.toolTip = text
     }
 
     func setElapsed(seconds: Double?, running: Bool) {
@@ -598,10 +596,23 @@ final class ControlPanel: NSObject {
 
     func setUpdateStatus(_ text: String) {
         setField(updateStatusLabel, text)
+        updateStatusLabel.toolTip = text
     }
 
     func setPointerReadback(_ text: String) {
-        setField(speedReadbackLabel, text)
+        speedReadbackLabel.toolTip = text
+        // The controller supplies raw hexadecimal readings in its diagnostic string.
+        let readings = text.matches(of: #/\(([0-9a-fA-F]{4})\)/#).compactMap {
+            UInt16($0.output.1, radix: 16)
+        }
+        if text.hasPrefix("硬件原值："), readings.count == 1 {
+            setField(speedReadbackLabel, "当前速度：100%（设备原值）")
+        } else if text.hasPrefix("硬件读回："), readings.count == 2, readings[1] > 0 {
+            let percent = Int((Double(readings[0]) / Double(readings[1]) * 100).rounded())
+            setField(speedReadbackLabel, "当前速度：\(percent)% · 断开后恢复 100%")
+        } else {
+            setField(speedReadbackLabel, text)
+        }
     }
 
     func setCountdown(active: Bool, minutes: UInt32, remaining: UInt32?) {
@@ -664,7 +675,7 @@ final class ControlPanel: NSObject {
 
     @objc private func speedSegmentChanged(_ sender: NSSegmentedControl) {
         let index = sender.selectedSegment
-        if index == 4 {
+        if index == 5 {
             let percent = sliderPercent(speedSlider.doubleValue)
             speedSlider.doubleValue = Double(percent)
             customPercent = percent
@@ -684,8 +695,8 @@ final class ControlPanel: NSObject {
             sender.doubleValue = Double(percent)
         }
         customPercent = percent
-        if speedSegment.selectedSegment != 4 {
-            speedSegment.selectedSegment = 4
+        if speedSegment.selectedSegment != 5 {
+            speedSegment.selectedSegment = 5
         }
         updateSpeedValue(percent)
         // Dragging is continuous; only the settled value reaches the device.
@@ -739,13 +750,7 @@ final class ControlPanel: NSObject {
     }
 
     private func updateSpeedValue(_ percent: Int) {
-        // The approximate multiplier assumes the factory 20.00x baseline; the
-        // readback line under it shows what this device actually reports.
-        let raw = PointerSpeedPreset.custom(percent).targetRaw(baseline: DEFAULT_SPOTLIGHT_RAW)
-        setField(
-            speedValueLabel,
-            String(format: "%d%% (约 %.1fx)", percent, rawToScale(raw))
-        )
+        setField(speedValueLabel, "\(percent)%")
     }
 
     private func sendSpeed(_ preset: PointerSpeedPreset, debounce: Bool) {
@@ -768,7 +773,8 @@ final class ControlPanel: NSObject {
         case .slow25: return 1
         case .half50: return 2
         case .medium75: return 3
-        case .full100, .custom: return 4
+        case .full100: return 4
+        case .custom: return 5
         }
     }
 
@@ -778,6 +784,7 @@ final class ControlPanel: NSObject {
         case 1: return .slow25
         case 2: return .half50
         case 3: return .medium75
+        case 4: return .full100
         default: return .custom(clampSpeedPercent(customPercent))
         }
     }

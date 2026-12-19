@@ -191,38 +191,109 @@ private func qaMagnifyTile(
 /// Compare actual controls to the bezel, including tabs selected after launch.
 private func qaTabs() throws {
     let panel = ControlPanel(settings: Settings())
-    panel.setPermissions([false, false, false])
     let window = panel.window
-    guard let root = window.contentView?.subviews.first as? NSStackView,
+    guard let content = window.contentView,
+          let root = content.subviews.first as? NSStackView,
           let tabs = root.arrangedSubviews.compactMap({ $0 as? NSTabView }).first else {
         throw MessageError("Missing tabs")
     }
-    var failures: [String] = []
-    for item in tabs.tabViewItems {
-        tabs.selectTabViewItem(item)
-        window.layoutIfNeeded()
-        guard let page = item.view, let stack = page.subviews.first as? NSStackView else {
-            throw MessageError("Missing tab content")
-        }
-        func inspect(_ view: NSView) {
-            if view.isHidden { return }
-            if view is NSControl {
-                let rect = page.convert(view.bounds, from: view)
-                let inTab = tabs.convert(view.bounds, from: view)
-                if let field = view as? NSTextField, !field.isEditable, field.intrinsicContentSize.width > rect.width + 1 {
-                    failures.append("compressed \(field.stringValue) \(rect.width) need \(field.intrinsicContentSize.width)")
-                }
-                if !tabs.contentRect.insetBy(dx: 6, dy: 6).contains(inTab) {
-                    failures.append("\(item.label) \((view as? NSTextField)?.stringValue ?? String(describing: type(of: view))) \(rect)")
-                }
-            } else {
-                view.subviews.forEach(inspect)
+    let expectedTabs = ["演示特效", "遥控器", "计时", "通用"]
+    guard tabs.tabViewItems.map(\.label) == expectedTabs else {
+        throw MessageError("Expected four settings pages, got \(tabs.tabViewItems.map(\.label))")
+    }
+
+    func controls(in view: NSView) -> [NSControl] {
+        if view.isHidden { return [] }
+        if let control = view as? NSControl { return [control] }
+        return view.subviews.flatMap { controls(in: $0) }
+    }
+
+    func inspect(_ controls: [NSControl], inside boundary: NSRect, in view: NSView, context: String) throws {
+        var occupied: [(String, NSRect)] = []
+        for control in controls {
+            let rect = view.convert(control.bounds, from: control)
+            let intrinsic = control.intrinsicContentSize
+            let field = control as? NSTextField
+            let label = field?.stringValue ?? (control as? NSButton)?.title ?? String(describing: type(of: control))
+            if rect.isEmpty || !boundary.contains(rect) {
+                throw MessageError("\(context): \(label) outside bounds: \(rect) vs \(boundary)")
+            }
+            if let other = occupied.first(where: { $0.1.intersects(rect.insetBy(dx: 0.5, dy: 0.5)) }) {
+                throw MessageError("\(context): overlapping controls \(label) at \(rect), \(other.0) at \(other.1)")
+            }
+            occupied.append((label, rect))
+            let hasFullTextInHelp = !label.isEmpty && control.toolTip == label && field?.isEditable == false
+            if intrinsic.height > rect.height + 1 || (!hasFullTextInHelp && intrinsic.width > rect.width + 1) {
+                throw MessageError("\(context): compressed \(label): \(rect.size) vs \(intrinsic)")
             }
         }
-        inspect(stack)
     }
-    if !failures.isEmpty { throw MessageError(failures.joined(separator: "\n")) }
-    print("PASS tab controls inside native content bounds")
+
+    let requiredLabels = [["当前特效", "背景遮罩"], ["速度挡位", "长按下一页"],
+                          ["演讲计时", "课堂倒计时"], ["权限", "更新", "关于"]]
+    for scenario in 0..<3 {
+        let connected = scenario != 0
+        let custom = scenario == 2 ? 150 : 10
+        panel.apply(settings: Settings(pointerSpeedPreset: scenario == 0 ? .default : scenario == 1 ? .full100 : .custom(custom),
+                                       pointerSpeedCustom: custom))
+        panel.setStatus(color: connected ? .systemGreen : .systemOrange,
+                        text: connected ? "已连接 Logitech Spotlight · Bluetooth Low Energy" : "等待遥控器")
+        panel.setConnectButton(connected: connected)
+        panel.setEffect(.box)
+        panel.setMessage(connected ? String(repeating: "连接诊断：遥控器已就绪。", count: 18) : "")
+        let readback = ["连接遥控器后生效", "硬件读回：12.00x (0c00) · 退出恢复 24.00x (1800)",
+                        "硬件原值：24.00x (1800)"][scenario]
+        panel.setPointerReadback(readback)
+        panel.setElapsed(seconds: connected ? 359_999 : nil, running: connected)
+        panel.setCountdown(active: connected, minutes: UInt32.max, remaining: scenario == 2 ? UInt32.max : nil)
+        let permissions = [[false, false, false], [true, false, true], [true, true, true]][scenario]
+        panel.setPermissions(permissions)
+        panel.setUpdateStatus(connected ? String(repeating: "更新检查失败，请稍后重试。", count: 18) : "当前已是最新版本")
+
+        for (index, item) in tabs.tabViewItems.enumerated() {
+            tabs.selectTabViewItem(item)
+            window.layoutIfNeeded()
+            guard let page = item.view, page.window === window else {
+                throw MessageError("Missing visible AppKit page \(item.label)")
+            }
+            let pageControls = controls(in: page)
+            let labels = pageControls.compactMap { ($0 as? NSTextField)?.stringValue }
+            guard requiredLabels[index].allSatisfy(labels.contains) else {
+                throw MessageError("Missing settings content on \(item.label)")
+            }
+            if index == 1 {
+                let expectedReadback = ["连接遥控器后生效", "当前速度：50% · 断开后恢复 100%", "当前速度：100%（设备原值）"][scenario]
+                guard let segment = pageControls.compactMap({ $0 as? NSSegmentedControl }).first,
+                      segment.selectedSegment == [0, 4, 5][scenario],
+                      labels.contains("\(custom)%"),
+                      pageControls.contains(where: { ($0 as? NSTextField)?.stringValue == expectedReadback && $0.toolTip == readback }) else {
+                    throw MessageError("Pointer speed preset, custom percentage or readback mismatch")
+                }
+            }
+            if index == 3 {
+                let visible = pageControls.compactMap { $0 as? NSButton }.filter { $0.title == "去设置" }.count
+                guard visible == permissions.filter({ !$0 }).count else {
+                    throw MessageError("Incorrect visible permission buttons")
+                }
+            }
+            try inspect(pageControls, inside: tabs.contentRect.insetBy(dx: 6, dy: 6), in: tabs, context: item.label)
+            let header = root.arrangedSubviews.filter { $0 !== tabs }.flatMap { controls(in: $0) }
+            let connectTitle = connected ? "断开遥控器" : "连接遥控器"
+            guard header.contains(where: { ($0 as? NSButton)?.title == connectTitle && $0.window === window }) else {
+                throw MessageError("Connection control missing above \(item.label)")
+            }
+            var headerBounds = content.bounds.insetBy(dx: 6, dy: 6)
+            let tabTop = content.convert(tabs.bounds, from: tabs).maxY
+            headerBounds.size.height = headerBounds.maxY - tabTop
+            headerBounds.origin.y = tabTop
+            try inspect(header, inside: headerBounds, in: content, context: "\(item.label) header")
+            guard let bitmap = content.bitmapImageRepForCachingDisplay(in: content.bounds) else {
+                throw MessageError("Cannot allocate AppKit bitmap for \(item.label)")
+            }
+            content.cacheDisplay(in: content.bounds, to: bitmap)
+        }
+    }
+    print("PASS four native settings pages: 12 AppKit renders, connection header, speed readback and permission states within bounds")
 }
 
 private func qaCountdown(directory: URL) throws {
