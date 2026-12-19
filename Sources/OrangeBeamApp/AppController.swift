@@ -50,6 +50,7 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
     private var overlays: OverlayWindowController?
     private let countdownOverlay = CountdownOverlay()
     private var countdown = Countdown()
+    private var countdownInitialSeconds = DEFAULT_MINUTES * 60
     private var pageKeys: PageKeysState = .native
     private var unrestored: Unrestored = []
     private var remote: RemoteWorker?
@@ -168,6 +169,21 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
         overlays = OverlayWindowController()
         countdownOverlay.onStart = { [weak self] in self?.startCountdown(seconds: $0) }
         countdownOverlay.onCancel = { [weak self] in self?.cancelCountdown() }
+        countdownOverlay.onTogglePause = { [weak self] in
+            guard let self else { return }
+            self.countdown.togglePause(now: self.now)
+            self.refreshCountdown()
+        }
+        countdownOverlay.onAdjustMinutes = { [weak self] delta in
+            guard let self else { return }
+            self.countdown.adjustRemaining(minutes: delta, now: self.now)
+            self.refreshCountdown()
+        }
+        countdownOverlay.onRestart = { [weak self] in
+            guard let self else { return }
+            self.countdown.restart(seconds: self.countdownInitialSeconds, now: self.now)
+            self.refreshCountdown()
+        }
         if let demo = initialDemo {
             presentation.effect = demo.effect
             presentation.preview(now, seconds: Double(demo.seconds))
@@ -523,9 +539,9 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
             countdownActive = false
         case let .setup(setupMinutes, _):
             minutes = setupMinutes
-        case .running:
+        case .running, .paused:
             remaining = countdown.remaining(now)
-        case .finished:
+        case .overtime, .finished:
             remaining = 0
         }
         panel.setCountdown(active: countdownActive, minutes: minutes, remaining: remaining)
@@ -1023,7 +1039,8 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
 
     /// Advances the countdown, keeps the takeover in step and repaints panels.
     private func updateCountdown(now: Double) {
-        if let change = countdown.tick(now) {
+        if let change = countdown.tick(now, countsOvertime: countdownOverlay.countsOvertime) {
+            if case let .started(minutes) = change { countdownInitialSeconds = minutes * 60 }
             countdownChanged(change)
         }
         syncPageKeys()
@@ -1039,6 +1056,7 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
                 saveSettings()
             }
         case .timeUp:
+            countdownOverlay.playEndSound()
             let vibrated = remote.map { $0.vibrate(reminder: "⏰ 课堂倒计时：时间到") } ?? false
             logStandardError("COUNTDOWN time up vibrated=\(vibrated)")
             setMessage(
@@ -1403,8 +1421,14 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
         countdownOverlay.open(minutes: settings.countdownMinutes)
     }
 
+    private func refreshCountdown() {
+        updateCountdown(now: now)
+        refreshPanel(permissions: false)
+    }
+
     private func startCountdown(seconds: UInt32) {
-        countdown = .running(deadline: now + Double(seconds))
+        countdownInitialSeconds = seconds
+        countdown.restart(seconds: seconds, now: now)
         if seconds % 60 == 0 { countdownChanged(.started(seconds / 60)) }
         syncPageKeys()
         refreshPanel(permissions: false)

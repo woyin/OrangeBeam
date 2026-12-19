@@ -32,7 +32,11 @@ public enum Countdown: Equatable {
     case idle
     case setup(minutes: UInt32, startAt: Double)
     case running(deadline: Double)
+    case paused(seconds: Double)
+    case overtime(since: Double)
     case finished(until: Double)
+
+    private static let maxDuration = MAX_MINUTES * 60 + 59
 
     public static func parseDuration(_ text: String) -> UInt32? {
         let parts = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -46,7 +50,43 @@ public enum Countdown: Equatable {
         return total > 0 ? total : nil
     }
 
+    /// Accepts one to six distinct durations in the same format as manual input.
+    public static func parsePresets(_ text: String) -> [UInt32]? {
+        let parts = text.replacingOccurrences(of: "，", with: ",").components(separatedBy: ",")
+        guard (1...6).contains(parts.count) else { return nil }
+        let seconds = parts.compactMap(parseDuration)
+        guard seconds.count == parts.count, Set(seconds).count == seconds.count else { return nil }
+        return seconds
+    }
+
     public init() { self = .idle }
+
+    public mutating func restart(seconds: UInt32, now: Double) {
+        let duration = min(max(seconds, 1), Self.maxDuration)
+        self = .running(deadline: now + Double(duration))
+    }
+
+    public mutating func togglePause(now: Double) {
+        switch self {
+        case let .running(deadline) where now < deadline:
+            self = .paused(seconds: deadline - now)
+        case let .paused(seconds):
+            self = .running(deadline: now + seconds)
+        default:
+            break
+        }
+    }
+
+    /// Adjusts active time while preserving pause, unless the adjustment reaches zero.
+    public mutating func adjustRemaining(minutes: Int32, now: Double) {
+        guard let seconds = timeLeft(now), seconds > 0 else { return }
+        let adjusted = min(max(seconds + Double(minutes) * 60, 0), Double(Self.maxDuration))
+        if case .paused = self, adjusted > 0 {
+            self = .paused(seconds: adjusted)
+        } else {
+            self = .running(deadline: now + adjusted)
+        }
+    }
 
     /// Long press or menu item: idle starts setup with the last used minutes;
     /// setup, running and the "time is up" panel all return to idle.
@@ -74,12 +114,16 @@ public enum Countdown: Equatable {
 
     /// Advances the state machine; at most one change happens per call.
     public mutating func tick(_ now: Double) -> Change? {
+        tick(now, countsOvertime: false)
+    }
+
+    public mutating func tick(_ now: Double, countsOvertime: Bool) -> Change? {
         switch self {
         case let .setup(minutes, startAt) where now >= startAt:
             self = .running(deadline: startAt + Double(minutes) * 60.0)
             return .started(minutes)
         case let .running(deadline) where now >= deadline:
-            self = .finished(until: deadline + FINISHED_SECONDS)
+            self = countsOvertime ? .overtime(since: deadline) : .finished(until: deadline + FINISHED_SECONDS)
             return .timeUp
         case let .finished(until) where now >= until:
             self = .idle
@@ -90,15 +134,28 @@ public enum Countdown: Equatable {
     }
 
     /// Whole seconds left, rounded up, so the last second still shows 1 and the
-    /// deadline itself shows 0. Nil while not running.
+    /// deadline itself shows 0. Available while running or paused.
     public func remaining(_ now: Double) -> UInt32? {
-        guard case let .running(deadline) = self else { return nil }
-        let delta = deadline - now
-        if delta.isNaN { return 0 }
-        let left = max(delta, 0.0).rounded(.up)
-        if left <= 0 { return 0 }
-        if left >= Double(UInt32.max) { return UInt32.max }
-        return UInt32(left)
+        timeLeft(now).map { Self.displaySeconds($0.rounded(.up)) }
+    }
+
+    public func overtime(_ now: Double) -> UInt32? {
+        guard case let .overtime(since) = self else { return nil }
+        return Self.displaySeconds((now - since).rounded(.down))
+    }
+
+    private func timeLeft(_ now: Double) -> Double? {
+        switch self {
+        case let .running(deadline): return deadline - now
+        case let .paused(seconds): return seconds
+        default: return nil
+        }
+    }
+
+    private static func displaySeconds(_ value: Double) -> UInt32 {
+        guard value > 0 else { return 0 }
+        if value >= Double(UInt32.max) { return UInt32.max }
+        return UInt32(value)
     }
 
     /// Only setup needs the short page-turn keys; every other state leaves them
