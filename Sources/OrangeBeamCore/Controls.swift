@@ -150,7 +150,9 @@ public final class TemporaryTopButton {
         index: UInt8,
         feature: UInt8,
         cid: UInt16,
-        unrestored: Reporting?
+        unrestored: Reporting?,
+        beforeWrite: (Reporting) throws -> Void = { _ in },
+        afterRollback: () -> Void = {}
     ) throws -> TemporaryTopButton {
         // Verify the control and its capability before writing anything.
         let countReply = try transport(
@@ -218,6 +220,7 @@ public final class TemporaryTopButton {
                     + "another client or an unfinished session may own it. No settings changed."
             )
         }
+        try beforeWrite(original)
         let lease = TemporaryTopButton(
             transport: transport,
             index: index,
@@ -240,6 +243,7 @@ public final class TemporaryTopButton {
             var restoreError: Error?
             do {
                 try lease.restore()
+                afterRollback()
             } catch let error {
                 restoreError = error
             }

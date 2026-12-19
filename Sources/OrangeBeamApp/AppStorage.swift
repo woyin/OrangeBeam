@@ -59,23 +59,18 @@ enum AppStorage {
         return parseUnrestored(text)
     }
 
-    static func saveUnrestored(_ items: Unrestored) {
-        guard let url = unrestoredURL else { return }
+    static func saveUnrestored(_ items: Unrestored) throws {
+        guard let url = unrestoredURL else { throw MessageError("找不到按键恢复目录") }
+        try writeUnrestored(items, to: url)
+    }
+
+    static func writeUnrestored(_ items: Unrestored, to url: URL) throws {
         let manager = FileManager.default
-        do {
-            if items.isEmpty {
-                if manager.fileExists(atPath: url.path) {
-                    try manager.removeItem(at: url)
-                }
-            } else {
-                try manager.createDirectory(
-                    at: url.deletingLastPathComponent(),
-                    withIntermediateDirectories: true
-                )
-                try formatUnrestored(items).write(to: url, atomically: true, encoding: .utf8)
-            }
-        } catch let error {
-            logStandardError("REMOTE could not record diverted controls: \(errorMessage(error))")
+        if items.isEmpty {
+            if manager.fileExists(atPath: url.path) { try manager.removeItem(at: url) }
+        } else {
+            try manager.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try formatUnrestored(items).write(to: url, atomically: true, encoding: .utf8)
         }
     }
 }

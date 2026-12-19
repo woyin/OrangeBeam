@@ -21,10 +21,14 @@ func qaRemoteWorker() throws {
     let unknown = UnrestoredEntry(cid: 0x1234, reporting: Reporting(flags: 0, mappedTo: 0x1234))
     let original = UnrestoredEntry(cid: TOP_HOLD, reporting: Reporting(flags: 0, mappedTo: TOP_HOLD))
     let pageOriginal = UnrestoredEntry(cid: NEXT_SHORT, reporting: Reporting(flags: 0, mappedTo: NEXT_SHORT))
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let file = folder.appendingPathComponent("diverted-controls.txt")
+    defer { try? FileManager.default.removeItem(at: folder) }
     let device = QARemoteDevice(savedPageKey: true)
     let events = QARemoteEvents()
     let worker = RemoteWorker.start(unrestored: [unknown, original, pageOriginal], pointerSpeed: .slow25,
-                                    isBluetooth: true, open: { device }, notify: events.append)
+                                    isBluetooth: true, open: { device },
+                                    persist: { try AppStorage.writeUnrestored($0, to: file) }, notify: events.append)
     defer { _ = worker.stop() }
     try require(events.speedUnavailable.wait(timeout: .now() + 3) == .success, "initial speed failure not reported")
     try require(events.connectedRecord.contains(unknown) && events.connectedRecord.contains(original), "saved record dropped on adoption")
@@ -36,6 +40,8 @@ func qaRemoteWorker() throws {
     try require(worker.setPointerSpeed(preset: .half50, customPercent: 0), "live speed update rejected")
     try require(events.speedChanged.wait(timeout: .now() + 3) == .success && events.actualSpeed == 0x0a00, "live speed update failed")
     try require(events.buttonEdges.suffix(2).elementsEqual([true, false]), "live update lost release")
+    let saved = parseUnrestored(try String(contentsOf: file, encoding: .utf8))
+    try require(saved.contains(original) && !saved.contains(pageOriginal), "missing on-disk control record")
     let timeout = worker.join(timeout: 0.01)
     try require(timeout.error != nil && timeout.unrestored.contains(original), "timed-out join reported success or lost recovery record")
     try require(worker.isRunning, "timed-out join marked live worker completed")
@@ -45,6 +51,10 @@ func qaRemoteWorker() throws {
     try require(worker.stop().unrestored == result.unrestored, "second stop changed outcome")
     try require(!worker.vibrate(reminder: "late"), "finished worker accepted command")
 
+    let leftover = parseUnrestored(try String(contentsOf: file, encoding: .utf8))
+    try require(leftover == [unknown], "disk record diverged after cleanup")
+    try AppStorage.writeUnrestored([], to: file)
+    try require(!FileManager.default.fileExists(atPath: file.path), "empty recovery file retained")
     let failed = QARemoteDevice(failPagePair: true)
     let failureEvents = QARemoteEvents()
     let third = RemoteWorker.start(unrestored: [original], pointerSpeed: .default, isBluetooth: true,
@@ -66,6 +76,13 @@ func qaRemoteWorker() throws {
     try require(unplugResult.error != nil && unplugResult.unrestored.contains(original), "disconnect did not preserve unresolved lease")
     try require(unplugEvents.disconnected.wait(timeout: .now() + 3) == .success, "disconnect did not end worker")
     try require(!second.isRunning && unplugEvents.buttonEdges.last == false, "disconnect failed to hide held state")
+    let blocked = QARemoteDevice()
+    blocked.clearTop()
+    let denied = RemoteWorker.start(unrestored: [], pointerSpeed: .default, isBluetooth: true,
+        open: { blocked }, persist: { _ in throw MessageError("offline read-only volume") }, notify: { _ in })
+    let deniedResult = denied.join(timeout: 3)
+    try require(deniedResult.error != nil && !denied.isRunning && blocked.writes == 0, "control changed without a durable record")
+    print("PASS worker recovery, failed persistence, input edges, queue overflow and disconnect")
 }
 
 private final class QARemoteEvents {
@@ -102,6 +119,8 @@ private final class QARemoteDevice: RemoteDeviceSession {
     private let controls = [TOP_HOLD, SWITCH_HIGHLIGHT, NEXT_HOLD, BACK_HOLD, NEXT_SHORT, BACK_SHORT]
     private(set) var flags: [UInt16: UInt8] = [TOP_HOLD: 1]
     private(set) var speed: UInt16 = 0x1400
+    func clearTop() { flags[TOP_HOLD] = 0 }
+    private(set) var writes = 0
     private var rejectInitialSpeed = true
     private let failPagePair: Bool
 
@@ -131,6 +150,7 @@ private final class QARemoteDevice: RemoteDeviceSession {
         case (5, 2):
             payload = self.bytes(cid) + [flags[cid, default: 0]] + self.bytes(cid) + [0]
         case (5, 3):
+            writes += 1
             if failPagePair && ((cid == BACK_SHORT && p[2] & 1 != 0) || (cid == NEXT_SHORT && p[2] & 1 == 0)) {
                 throw MessageError("simulated page control write failure")
             }

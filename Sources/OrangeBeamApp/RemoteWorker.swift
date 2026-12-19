@@ -67,6 +67,7 @@ enum RemoteCommand {
 struct RemoteOutcome {
     var error: String?
     var unrestored: Unrestored
+    var timedOut = false
 }
 
 // MARK: - Thread primitives
@@ -118,13 +119,24 @@ private final class RemoteInbox {
 }
 
 /// The thread owns completion independently of the public worker handle, so
-/// releasing the handle can still stop and join the active session.
+/// releasing the handle can request cleanup without blocking the caller.
 private final class RemoteCompletion {
     private let condition = NSCondition()
     private var outcome: RemoteOutcome?
     private var recovery: Unrestored
 
-    init(unrestored: Unrestored) { recovery = unrestored }
+    private let finished = DispatchGroup()
+
+    init(unrestored: Unrestored) {
+        recovery = unrestored
+        finished.enter()
+    }
+
+    func whenFinished(_ callback: @escaping (RemoteOutcome) -> Void) {
+        finished.notify(queue: .main) { [self] in
+            callback(join(timeout: 0, onWorker: false))
+        }
+    }
 
     var isFinished: Bool {
         condition.lock()
@@ -141,6 +153,7 @@ private final class RemoteCompletion {
     func complete(_ result: RemoteOutcome) {
         condition.lock()
         outcome = result
+        finished.leave()
         condition.broadcast()
         condition.unlock()
     }
@@ -153,7 +166,7 @@ private final class RemoteCompletion {
             if !condition.wait(until: deadline) { break }
         }
         return outcome ?? RemoteOutcome(
-            error: "遥控器清理尚未完成；已保留恢复记录。", unrestored: recovery
+            error: "遥控器清理尚未完成；已保留恢复记录。", unrestored: recovery, timedOut: true
         )
     }
 }
@@ -202,7 +215,7 @@ final class RemoteWorker {
                      open: {
                          try ensureInputAvailable()
                          return try HIDDeviceSession(device: info.device)
-                     }, secureInput: secureInputEnabled, notify: notify)
+                     }, secureInput: secureInputEnabled, persist: AppStorage.saveUnrestored, notify: notify)
     }
 
     static func start(
@@ -211,6 +224,7 @@ final class RemoteWorker {
         isBluetooth: Bool,
         open: @escaping () throws -> RemoteDeviceSession,
         secureInput: @escaping () -> Bool = { false },
+        persist: @escaping (Unrestored) throws -> Void = { _ in },
         notify: @escaping (RemoteEvent) -> Void
     ) -> RemoteWorker {
         let worker = RemoteWorker(unrestored: unrestored)
@@ -220,7 +234,10 @@ final class RemoteWorker {
             isBluetooth: isBluetooth, open: open, secureInput: secureInput,
             preset: pointerSpeed, observed: unrestored,
             stop: worker.stopFlag, inbox: worker.inbox,
-            remember: completion.remember, notify: notify
+            remember: { record in
+                try persist(record)
+                completion.remember(record)
+            }, notify: notify
         )
         let thread = Thread {
             let result = run.execute()
@@ -250,6 +267,8 @@ final class RemoteWorker {
         enqueue(.setPointerSpeed(preset: preset, customPercent: customPercent))
     }
 
+    func whenFinished(_ callback: @escaping (RemoteOutcome) -> Void) { completion.whenFinished(callback) }
+
     var isRunning: Bool {
         !completion.isFinished && !stopFlag.isSet
     }
@@ -273,7 +292,9 @@ final class RemoteWorker {
     }
 
     deinit {
-        _ = stop()
+        // The thread owns its session and completion. Never join again on AppKit.
+        stopFlag.set()
+        inbox.close()
     }
 }
 
@@ -337,7 +358,7 @@ private final class RemoteRun {
     private let inbox: RemoteInbox
     private let notify: (RemoteEvent) -> Void
 
-    private let remember: (Unrestored) -> Void
+    private let remember: (Unrestored) throws -> Void
     private var session: RemoteDeviceSession?
     private var transport: Transport?
     private let index: UInt8 = 1
@@ -362,7 +383,7 @@ private final class RemoteRun {
         observed: Unrestored,
         stop: RemoteFlag,
         inbox: RemoteInbox,
-        remember: @escaping (Unrestored) -> Void,
+        remember: @escaping (Unrestored) throws -> Void,
         notify: @escaping (RemoteEvent) -> Void
     ) {
         self.isBluetooth = isBluetooth
@@ -488,18 +509,10 @@ private final class RemoteRun {
             return
         }
         do {
-            let reply = try transport(try getPointerSpeedRequest(device: index, feature: speedFeature))
-            guard let baseline = parsePointerSpeed(reply: reply) else {
-                throw MessageError("设备没有返回当前指针速度")
-            }
-            let target = preset.targetRaw(baseline: baseline)
-            let lease = try TemporaryPointerSpeed.start(
-                transact: transport,
-                device: index,
-                feature: speedFeature,
-                targetRaw: target
-            )
+            let lease = try TemporaryPointerSpeed.readOriginal(transact: transport, device: index, feature: speedFeature)
             speedLease = lease
+            let target = preset.targetRaw(baseline: lease.originalRaw)
+            try lease.update(transact: transport, targetRaw: target)
             notify(.pointerSpeed(actualRaw: lease.actualRaw, originalRaw: lease.originalRaw))
             if lease.actualRaw != target {
                 logStandardError(
@@ -637,8 +650,12 @@ private final class RemoteRun {
             notify(.pointerSpeed(actualRaw: lease.actualRaw, originalRaw: lease.originalRaw))
         } catch let error {
             logStandardError("REMOTE pointer speed update failed: \(errorMessage(error))")
-            notify(.message("指针速度未改变：\(errorMessage(error))"))
-            notify(.pointerSpeed(actualRaw: lease.actualRaw, originalRaw: lease.originalRaw))
+            notify(.message("指针速度调整失败：\(errorMessage(error))"))
+            if lease.readbackConfirmed {
+                notify(.pointerSpeed(actualRaw: lease.actualRaw, originalRaw: lease.originalRaw))
+            } else {
+                notify(.pointerSpeedUnavailable("未能确认当前速度，请重试"))
+            }
         }
     }
 
@@ -672,59 +689,29 @@ private final class RemoteRun {
     /// The core lease can throw after a write with failed rollback. Capture the
     /// original before that write, so even an unsuccessful acquisition is recoverable.
     private func acquire(_ cid: UInt16, transport: @escaping Transport) throws -> TemporaryTopButton {
-        var original: Reporting?
-        var attempted = false
-        var rollbackVerified = false
-        let tracked: Transport = { [weak self] request in
-            if request.function == 3, request.softwareId == 0x0a, let original {
-                guard let self else { throw MessageError("遥控器会话已结束") }
-                // Publish the original before checking stop. A timeout can
-                // therefore never return before a subsequent write is recorded.
-                self.record(cid, original)
-                attempted = true
+        try TemporaryTopButton.startOrAdopt(
+            transport: transport, index: index, feature: feature, cid: cid, unrestored: leftover(cid),
+            beforeWrite: { original in
                 guard !self.stop.isSet else { throw MessageError("遥控器正在停止") }
-            }
-            let reply = try transport(request)
-            if request.function == 2 {
-                let actual = try Self.reporting(reply, cid: cid)
-                if request.softwareId == 0x0a && !attempted { original = actual }
-                if request.softwareId == 0x0b && attempted && actual == original {
-                    rollbackVerified = true
-                }
-            }
-            return reply
-        }
-        do {
-            let lease = try TemporaryTopButton.startOrAdopt(
-                transport: tracked, index: index, feature: feature, cid: cid, unrestored: leftover(cid)
-            )
-            record(cid, lease.original)
-            return lease
-        } catch {
-            if rollbackVerified { forget(cid) }
-            throw error
-        }
+                try self.record(cid, original)
+            },
+            afterRollback: { self.forget(cid) }
+        )
     }
 
-    private static func reporting(_ reply: Report, cid: UInt16) throws -> Reporting {
-        let bytes = reply.payload
-        guard bytes.count >= 5, UInt16(bytes[0]) << 8 | UInt16(bytes[1]) == cid else {
-            throw MessageError("按键原值响应不完整")
-        }
-        let mapped = UInt16(bytes[3]) << 8 | UInt16(bytes[4])
-        let high = bytes.count > 5 ? UInt16(bytes[5]) : 0
-        return Reporting(flags: UInt16(bytes[2]) | high << 8, mappedTo: mapped == 0 ? cid : mapped)
-    }
-
-    private func record(_ cid: UInt16, _ original: Reporting) {
+    private func record(_ cid: UInt16, _ original: Reporting) throws {
         let entry = UnrestoredEntry(cid: cid, reporting: original)
-        mergeRecord(record: &observed, cids: [cid], entries: [entry])
-        remember(observed)
+        var next = observed
+        mergeRecord(record: &next, cids: [cid], entries: [entry])
+        guard next != observed else { return }
+        try remember(next)
+        observed = next
     }
 
     private func forget(_ cid: UInt16) {
         observed.removeAll { $0.cid == cid }
-        remember(observed)
+        do { try remember(observed) }
+        catch { logStandardError("REMOTE recovery record cleanup: \(errorMessage(error))") }
     }
 
     // MARK: Cleanup

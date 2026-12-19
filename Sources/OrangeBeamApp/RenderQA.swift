@@ -580,6 +580,7 @@ func runRenderFixtures(directory: URL) throws {
     }
 
     try qaMagnifyTile(background: background, bounds: bounds)
+    try qaRemoteWorker()
     try qaApplicationEdges()
     try qaTabs()
     try qaCountdown(directory: directory)

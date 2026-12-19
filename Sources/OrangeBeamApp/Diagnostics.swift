@@ -160,7 +160,7 @@ func capture(_ session: HIDDeviceSession, seconds: UInt64) throws {
         try ensureInputAvailable()
         let remaining = duration - Date().timeIntervalSince(start)
         let timeout = Int(min(max(remaining * 1000, 1), 100))
-        guard let data = session.readTimeout(timeout) else { continue }
+        guard let data = try session.readReport(timeout) else { continue }
         try ensureInputAvailable()
         reports += 1
         writeLine(millis(start) + "ms" + hexBytes(data[...]))
@@ -224,7 +224,7 @@ func watchTop(
         var reports = 0
         while Date() < deadline && stop.received() == 0 {
             try ensureInputAvailable()
-            guard let data = session.readTimeout(100) else { continue }
+            guard let data = try session.readReport(100) else { continue }
             try ensureInputAvailable()
             reports += 1
             writeLine(millis(start) + "ms" + hexBytes(data[...]))
@@ -316,7 +316,7 @@ func watchControls(
             var reports = 0
             while Date() < deadline && stop.received() == 0 {
                 try ensureInputAvailable()
-                guard let data = session.readTimeout(100) else { continue }
+                guard let data = try session.readReport(100) else { continue }
                 try ensureInputAvailable()
                 reports += 1
                 let milliseconds = millis(start)
@@ -433,7 +433,7 @@ func watchPageKeys(
         var reports = 0
         while Date() < deadline && stop.received() == 0 {
             try ensureInputAvailable()
-            guard let data = session.readTimeout(100) else { continue }
+            guard let data = try session.readReport(100) else { continue }
             try ensureInputAvailable()
             reports += 1
             let milliseconds = millis(start)
@@ -565,25 +565,15 @@ func testSpeed(
     let transport = transport(session)
     // Read the current value first so the percentage applies to this device's
     // own baseline instead of an assumed factory value.
-    let currentReply = try transact(
-        session,
-        request: try getPointerSpeedRequest(device: index, feature: feature)
-    )
-    guard let current = parsePointerSpeed(reply: currentReply) else {
-        throw MessageError("Pointer speed read returned nothing; the device setting was not changed.")
-    }
+    let lease = try TemporaryPointerSpeed.readOriginal(transact: transport, device: index, feature: feature)
+    let current = lease.originalRaw
     let target = PointerSpeedPreset.custom(percentage).targetRaw(baseline: current)
     print("POINTER_SPEED original raw=0x\(hex4(current)) scale=\(scaleText(current))")
     print("POINTER_SPEED requested \(percentage)% raw=0x\(hex4(target)) scale=\(scaleText(target))")
     if stop.received() != 0 {
         throw MessageError("Stopped before changing pointer speed")
     }
-    let lease = try TemporaryPointerSpeed.start(
-        transact: transport,
-        device: index,
-        feature: feature,
-        targetRaw: target
-    )
+    try lease.update(transact: transport, targetRaw: target)
     print("POINTER_SPEED actual raw=0x\(hex4(lease.actualRaw)) scale=\(scaleText(lease.actualRaw))")
     if lease.actualRaw != target {
         logStandardError(

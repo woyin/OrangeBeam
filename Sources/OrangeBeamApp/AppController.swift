@@ -43,6 +43,7 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
 
     private let start = ContinuousClock.now
     private var stoppingRemote = false
+    private var cleanupTimedOut = false
     private let initialDemo: (effect: Effect, seconds: UInt64)?
     private var settings: Settings
     private var presentation: Presentation
@@ -198,7 +199,7 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard stoppingRemote || remote != nil else { return .terminateNow }
+        guard !cleanupTimedOut, stoppingRemote || remote != nil else { return .terminateNow }
         closing = true
         frameTimer?.invalidate()
         stopDisplayLink()
@@ -637,7 +638,14 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
         DispatchQueue.global(qos: .userInitiated).async {
             let outcome = worker.stop()
             DispatchQueue.main.async { [self] in
-                self.finishDisconnect(outcome)
+                if outcome.timedOut {
+                    self.cleanupTimedOut = true
+                    self.setMessage("遥控器清理超时，暂缓重连。按键恢复记录已保留。")
+                    if self.closing { NSApplication.shared.reply(toApplicationShouldTerminate: true) }
+                    worker.whenFinished { [self] final in self.finishDisconnect(final) }
+                } else {
+                    self.finishDisconnect(outcome)
+                }
             }
         }
     }
@@ -645,7 +653,7 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
     private func finishDisconnect(_ outcome: RemoteOutcome) {
         stoppingRemote = false
         unrestored = outcome.unrestored
-        AppStorage.saveUnrestored(unrestored)
+        cleanupTimedOut = false
         if let error = outcome.error {
             logStandardError("REMOTE STOP ERROR: \(error)")
             setMessage("遥控器断开，设备恢复情况请核对。\(error)")
@@ -682,7 +690,6 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
             // The worker sends the complete record, including leftovers it
             // could not resolve. Keep it in memory too: the page-key takeover
             // appends to this list.
-            AppStorage.saveUnrestored(record)
             unrestored = record
             pointerSpeedAvailable = nil
             pointerSpeedOriginal = nil
@@ -701,7 +708,6 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
             // Replace only the short page-key entries, so a forced quit during
             // setup is recoverable and no other control's original is dropped.
             mergeRecord(record: &unrestored, cids: SHORT_PAGE_KEYS, entries: pageRecord)
-            AppStorage.saveUnrestored(unrestored)
             switch outcome {
             case .diverted: pageKeys = .diverted
             case .refused: pageKeys = .refused

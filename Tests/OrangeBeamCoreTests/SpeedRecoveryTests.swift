@@ -30,6 +30,21 @@ private final class SpeedDevice {
 }
 
 func runSpeedRecoveryTests() {
+    runTest("unconfirmed restoration cannot suppress a retry at the last known speed") {
+        let device = SpeedDevice()
+        let lease = try device.begin(0x0a00)
+        do {
+            try lease.update(transact: { request in
+                if request.function == 0 || request.softwareId == 0x0b { throw MessageError("offline") }
+                return try device.send(request)
+            }, preset: .slow25)
+            check(false)
+        } catch { check(lease.armed) }
+        try lease.update(transact: device.send, preset: .half50)
+        checkEqual(device.value, 0x0a00)
+        try lease.finish(transact: device.send)
+    }
+
     runTest("failed start must verify the original value") {
         let device = SpeedDevice()
         device.failNextReadback = true

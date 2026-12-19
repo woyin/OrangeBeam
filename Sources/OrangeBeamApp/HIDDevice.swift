@@ -278,11 +278,6 @@ final class HIDDeviceSession: RemoteDeviceSession {
         try reports.read(milliseconds)
     }
 
-    /// Compatibility for the finite diagnostic reads.
-    func readTimeout(_ milliseconds: Int) -> [UInt8]? {
-        try? readReport(milliseconds)
-    }
-
     func checkTransaction() throws {
         try reports.check()
         try ensureInputAvailable()
