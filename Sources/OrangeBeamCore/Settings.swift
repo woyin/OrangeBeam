@@ -113,6 +113,8 @@ public struct Settings: Equatable {
     public var screenReminder: ScreenReminder
     /// Minutes offered next time the countdown is set up.
     public var countdownMinutes: UInt32
+    /// Last manual duration with seconds. Remote setup still uses whole minutes.
+    public var countdownSeconds: UInt32?
     public var updateCheck: UpdateCheck
     /// Unix seconds of the last successful update check.
     public var lastUpdateCheck: UInt64?
@@ -193,6 +195,10 @@ public struct Settings: Equatable {
                 if let mode = ScreenReminder.all.first(where: { $0.key == value }) {
                     settings.screenReminder = mode
                 }
+            case "countdown_seconds":
+                if let seconds = UInt32(value), (1...(MAX_MINUTES * 60 + 59)).contains(seconds) {
+                    settings.countdownSeconds = seconds
+                }
             case "countdown_minutes":
                 if let minutes = UInt32(value) {
                     settings.countdownMinutes = clampMinutes(minutes)
@@ -239,6 +245,7 @@ public struct Settings: Equatable {
         lines.append("back-hold=" + backHold.key)
         lines.append("timers=" + timerText.joined(separator: ","))
         lines.append("countdown_minutes=" + String(countdownMinutes))
+        if let countdownSeconds { lines.append("countdown_seconds=" + String(countdownSeconds)) }
         lines.append("radius=" + formatRustDouble(radius.rounded()))
         lines.append("shade=" + String(format: "%.2f", shade))
         lines.append("zoom=" + formatRustDouble(zoom))

@@ -1,6 +1,16 @@
 import OrangeBeamCore
 
 func runClockTests() {
+    runTest("clock remembers seconds without changing remote setup") {
+        var settings = Settings.parse("countdown_minutes=12\n")
+        checkEqual(settings.countdownSeconds, nil)
+        settings.countdownSeconds = 150
+        let stored = Settings.parse(settings.serialize())
+        checkEqual(stored.countdownSeconds, 150)
+        checkEqual(stored.countdownMinutes, 12)
+        checkEqual(Settings.parse("countdown_seconds=6000").countdownSeconds, nil)
+    }
+
     runTest("clock_pause_resume_and_restart") {
         var clock = Countdown.idle
         clock.restart(seconds: 150, now: 10)

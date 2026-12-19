@@ -205,9 +205,9 @@ final class CountdownOverlay: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         time.font = .monospacedDigitSystemFont(ofSize: max(14, fontSize.rounded(.down)), weight: .semibold)
     }
 
-    func open(minutes: UInt32) {
+    func open(minutes: UInt32, seconds: UInt32? = nil) {
         if current == nil && !editing {
-            input.stringValue = String(minutes)
+            input.stringValue = seconds.map(CountdownLook.digits) ?? String(minutes)
             showEditor()
         }
         if panel.isMiniaturized { panel.deminiaturize(nil) }

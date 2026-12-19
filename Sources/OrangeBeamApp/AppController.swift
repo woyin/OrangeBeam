@@ -1051,7 +1051,8 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
         switch change {
         case let .started(minutes):
             logStandardError("COUNTDOWN started minutes=\(minutes)")
-            if settings.countdownMinutes != minutes {
+            if settings.countdownMinutes != minutes || settings.countdownSeconds != nil {
+                settings.countdownSeconds = nil
                 settings.countdownMinutes = minutes
                 saveSettings()
             }
@@ -1418,7 +1419,7 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
     }
 
     func panelOpenCountdown() {
-        countdownOverlay.open(minutes: settings.countdownMinutes)
+        countdownOverlay.open(minutes: settings.countdownMinutes, seconds: settings.countdownSeconds)
     }
 
     private func refreshCountdown() {
@@ -1429,7 +1430,12 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
     private func startCountdown(seconds: UInt32) {
         countdownInitialSeconds = seconds
         countdown.restart(seconds: seconds, now: now)
-        if seconds % 60 == 0 { countdownChanged(.started(seconds / 60)) }
+        if seconds % 60 == 0 {
+            countdownChanged(.started(seconds / 60))
+        } else if settings.countdownSeconds != seconds {
+            settings.countdownSeconds = seconds
+            saveSettings()
+        }
         syncPageKeys()
         refreshPanel(permissions: false)
         tick()

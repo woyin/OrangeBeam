@@ -266,6 +266,7 @@ runTest("instance_lock_and_signals") {
 }
 
 runSpeedRecoveryTests()
+runClockTests()
 
 print("OrangeBeamCoreTests: \(passedTests) passed, \(failedTests) failed (\(passedAssertions) assertions)")
 exit(failedTests == 0 ? 0 : 1)
