@@ -23,7 +23,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Test
-        run: swift run OrangeBeamCoreTests
+        run: |
+          swift run OrangeBeamCoreTests
+          swift run OrangeBeamAppTests
       - name: Offscreen rendering checks
         run: swift run orange-beam render-fixtures "$RUNNER_TEMP/render-qa"
       - name: Bundle (ad-hoc signed, not notarized)

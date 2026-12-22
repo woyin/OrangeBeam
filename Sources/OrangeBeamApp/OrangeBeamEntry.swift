@@ -308,7 +308,7 @@ func execute(_ command: Command) throws {
     }
 }
 
-func runMain() -> Int32 {
+public func runMain() -> Int32 {
     do {
         let command = try parseArguments(Array(CommandLine.arguments.dropFirst()))
         try execute(command)
@@ -318,5 +318,3 @@ func runMain() -> Int32 {
         return 1
     }
 }
-
-exit(runMain())

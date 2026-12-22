@@ -14,25 +14,6 @@ func orangeBeamAppName() -> String {
 
 /// Where the shop window posts when a duplicate launch asks it to come forward.
 private let showPanelNotificationName = "io.github.woyin.orangebeam.showControls"
-/// How long a double-click switch shows the newly selected effect.
-private let switchFlashSeconds: Double = 1.2
-
-/// Connection state shown in the menu and panel status line.
-private enum RemoteStatus {
-    case connecting
-    case connected(String)
-    case reconnecting
-    case waiting
-}
-
-/// How far the takeover of the short page keys has got; decides the setup hint.
-private enum PageKeysState {
-    case native
-    case requesting
-    case diverted
-    case refused
-}
-
 /// Native AppKit shell. Every window, menu and drawing call stays on the main
 /// thread; device I/O lives in RemoteWorker.
 final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate {
@@ -42,41 +23,20 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
     // MARK: Stored state
 
     private let start = ContinuousClock.now
-    private var stoppingRemote = false
-    private var cleanupTimedOut = false
     private let initialDemo: (effect: Effect, seconds: UInt64)?
     private var settings: Settings
     private var presentation: Presentation
     private let capture = ScreenCapture()
     private var overlays: OverlayWindowController?
-    private let countdownOverlay = CountdownOverlay()
-    private var countdown = Countdown()
-    private var countdownInitialSeconds = DEFAULT_MINUTES * 60
-    private var pageKeys: PageKeysState = .native
-    private var unrestored: Unrestored = []
-    private var remote: RemoteWorker?
-    private var remoteEpoch: UInt64 = 0
-    /// False after a manual disconnect, so the retry timer leaves it alone.
-    private var autoReconnect = true
-    private var remoteStatus: RemoteStatus = .connecting
-    private var battery: (level: UInt8, status: UInt8)?
-    private var pointerSpeedAvailable: Bool?
-    private var pointerSpeedOriginal: UInt16?
-    private var pointerSpeedActual: UInt16?
-    private var pointerSpeedNote: String?
+    private let countdown = CountdownCoordinator()
+    private let effects = EffectsCoordinator(captureAllowed: hasScreenCapturePermission())
+    private let remote = RemoteSessionCoordinator(unrestored: AppStorage.loadUnrestored())
     private var hotkeys: HotkeyManager?
     private let cursor = CursorHider()
-    private var captureAllowed: Bool
     private var panel: ControlPanel?
     private var message = ""
-    private var statusItem: NSStatusItem?
-    private var statusMenuItem: NSMenuItem?
-    private var effectMenuItem: NSMenuItem?
-    private var effectItems: [NSMenuItem] = []
-    private var timerItem: NSMenuItem?
-    private var updateItem: NSMenuItem?
-    private var talkTimer = PresentationTimer()
-    private var timerClock: UInt64?
+    private var menuBar: MenuBarController?
+    private let talkTimer = TalkTimerCoordinator()
     private var frameTimer: Timer?
     private var fastTimer = false
     /// CADisplayLink needs macOS 14, so the stored reference stays untyped.
@@ -85,14 +45,8 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
     private var screenCheckAt: Date = .distantPast
     private var panelRefreshAt: Date = .distantPast
     private var permissionRefreshAt: Date = .distantPast
-    private var toast: (panel: OverlayPanel, label: NSTextField)?
-    private var toastUntil: Date = .distantPast
-    private var retryAt: Date = .distantPast
-    private var updateChecker = UpdateChecker()
-    private var availableUpdate: UpdateChecker.AvailableUpdate?
-    private var updateFailure: String?
-    private var updateDueAt = Date().addingTimeInterval(30)
-    private var updateInFlight = false
+    private let toast = ToastPresenter()
+    private let updates = UpdateCoordinator()
     private var exitAfter: Double?
     private var closing = false
     private var stopSignals: StopSignals?
@@ -145,15 +99,21 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
         state.shade = loaded.shade
         state.zoom = loaded.zoom
         self.presentation = state
-        self.captureAllowed = hasScreenCapturePermission()
-        self.unrestored = AppStorage.loadUnrestored()
         super.init()
+        effects.environment = self
+        remote.environment = self
+        countdown.environment = self
+        updates.environment = self
+        updates.start(now: now)
+        talkTimer.environment = self
+        talkTimer.load(timers: settings.timers)
     }
 
     // MARK: NSApplicationDelegate
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        setupMenu()
+        menuBar = MenuBarController(target: self)
+        refreshMenu()
         DistributedNotificationCenter.default().addObserver(
             self,
             selector: #selector(showControlsNotification(_:)),
@@ -168,23 +128,6 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
             setMessage(errorMessage(error))
         }
         overlays = OverlayWindowController()
-        countdownOverlay.onStart = { [weak self] in self?.startCountdown(seconds: $0) }
-        countdownOverlay.onCancel = { [weak self] in self?.cancelCountdown() }
-        countdownOverlay.onTogglePause = { [weak self] in
-            guard let self else { return }
-            self.countdown.togglePause(now: self.now)
-            self.refreshCountdown()
-        }
-        countdownOverlay.onAdjustMinutes = { [weak self] delta in
-            guard let self else { return }
-            self.countdown.adjustRemaining(minutes: delta, now: self.now)
-            self.refreshCountdown()
-        }
-        countdownOverlay.onRestart = { [weak self] in
-            guard let self else { return }
-            self.countdown.restart(seconds: self.countdownInitialSeconds, now: self.now)
-            self.refreshCountdown()
-        }
         if let demo = initialDemo {
             presentation.effect = demo.effect
             presentation.preview(now, seconds: Double(demo.seconds))
@@ -192,19 +135,19 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
             refreshMenu()
         } else {
             showControls()
-            startRemote()
+            remote.start()
         }
         installTimer(fast: false)
         tick()
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard !cleanupTimedOut, stoppingRemote || remote != nil else { return .terminateNow }
+        guard remote.shouldDelayTermination else { return .terminateNow }
         closing = true
         frameTimer?.invalidate()
         stopDisplayLink()
         cursor.setHidden(false)
-        stopRemote()
+        remote.stop()
         return .terminateLater
     }
 
@@ -221,29 +164,17 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
                 overlay.retire()
             }
         }
-        countdownOverlay.retire()
-        toast?.panel.orderOut(nil)
+        countdown.retire()
+        toast.retire()
+        menuBar?.retire()
         instanceLock?.release()
     }
 
     // MARK: Clock
 
-    private var now: Double {
+    var now: Double {
         let elapsed = start.duration(to: .now).components
         return Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18
-    }
-
-    private func scheduleReconnect(_ delay: Double) {
-        retryAt = Date().addingTimeInterval(delay)
-    }
-
-    /// Connect at launch and after a disconnect, sleep or failed start.
-    /// Pairing itself is left to macOS; quitting the app releases the remote.
-    private func maybeReconnect() {
-        guard autoReconnect, !closing, initialDemo == nil, remote == nil, Date() >= retryAt else {
-            return
-        }
-        startRemote()
     }
 
     // MARK: Frame
@@ -318,8 +249,8 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
             NSApplication.shared.terminate(nil)
             return
         }
-        maybeReconnect()
-        maybeCheckForUpdates()
+        remote.maybeReconnect()
+        updates.maybeCheck(settings: settings)
 
         if let panel, panel.window.isVisible, Date() >= panelRefreshAt {
             panelRefreshAt = Date().addingTimeInterval(1.0)
@@ -344,12 +275,9 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
             setMessage("放大镜已停止：\(error)")
         }
 
-        checkTimers()
-        updateTimerUI()
-        updateCountdown(now: now)
-        if let toast, toast.panel.isVisible, Date() >= toastUntil {
-            toast.panel.orderOut(nil)
-        }
+        talkTimer.update()
+        countdown.update(now: now)
+        toast.expireIfNeeded()
 
         let active = presentation.active(now)
         // The effect stands in for the pointer only while the remote drives it
@@ -364,13 +292,13 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
             state: presentation,
             now: now,
             capture: capture,
-            captureAllowed: captureAllowed
+            captureAllowed: effects.captureAllowed
         )
         if let error = capture.error {
             setMessage("放大镜已停止：\(error)")
         } else if active && presentation.effect == .magnify && !capture.hasFrame {
             setMessage(
-                captureAllowed
+                effects.captureAllowed
                     ? "正在启动屏幕采集…"
                     : "实时放大需要屏幕录制权限；聚光和激光仍可使用。"
             )
@@ -382,131 +310,15 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
 
     // MARK: Menu bar
 
-    private func setupMenu() {
-        let menu = NSMenu()
-        menu.autoenablesItems = false
-        let statusLine = NSMenuItem(title: "", action: nil, keyEquivalent: "")
-        statusLine.isEnabled = false
-        menu.addItem(statusLine)
-        statusMenuItem = statusLine
-
-        let effects = NSMenu()
-        effects.autoenablesItems = false
-        for (index, effect) in EFFECTS.enumerated() {
-            let item = menuItem(
-                effectName(effect),
-                action: #selector(selectEffect(_:)),
-                key: "",
-                in: effects
-            )
-            item.tag = index
-            effectItems.append(item)
-        }
-        let effectParent = NSMenuItem(title: "", action: nil, keyEquivalent: "")
-        effectParent.submenu = effects
-        menu.addItem(effectParent)
-        effectMenuItem = effectParent
-
-        menu.addItem(NSMenuItem.separator())
-        timerItem = menuItem("开始计时", action: #selector(toggleTimerMenu(_:)), key: "", in: menu)
-        _ = menuItem(
-            "课堂倒计时…",
-            action: #selector(toggleCountdownMenu(_:)),
-            key: "",
-            in: menu
-        )
-        menu.addItem(NSMenuItem.separator())
-        _ = menuItem(
-            "控制面板…",
-            action: #selector(showControlsAction(_:)),
-            key: ",",
-            in: menu
-        )
-        updateItem = menuItem(
-            "检查更新…",
-            action: #selector(checkUpdatesAction(_:)),
-            key: "",
-            in: menu
-        )
-        menu.addItem(NSMenuItem.separator())
-        _ = menuItem(
-            "退出\(orangeBeamAppName())",
-            action: #selector(quitAction(_:)),
-            key: "q",
-            in: menu
-        )
-        refreshMenu()
-
-        let status = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        if let button = status.button {
-            button.image = AppController.statusGlyph()
-            button.imagePosition = .imageLeft
-            button.title = ""
-            button.toolTip = orangeBeamAppName()
-        }
-        status.menu = menu
-        statusItem = status
-    }
-
-    private func menuItem(
-        _ title: String,
-        action: Selector,
-        key: String,
-        in menu: NSMenu
-    ) -> NSMenuItem {
-        let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
-        item.target = self
-        menu.addItem(item)
-        return item
-    }
-
-    /// Menu bar glyph: the app icon's lamp, light cone and pool as a template
-    /// image, so macOS tints it for light, dark and highlighted menu bars.
-    private static func statusGlyph() -> NSImage? {
-        let image = NSImage(size: NSSize(width: 18.0, height: 18.0), flipped: false) { _ in
-            let ink = { (alpha: CGFloat) -> NSColor in
-                NSColor(srgbRed: 0.0, green: 0.0, blue: 0.0, alpha: alpha)
-            }
-            ink(1.0).setFill()
-            NSBezierPath(rect: NSRect(x: 8.4, y: 16.2, width: 1.2, height: 1.6)).fill()
-            NSBezierPath(
-                roundedRect: NSRect(x: 5.5, y: 13.4, width: 7.0, height: 3.0),
-                xRadius: 1.3,
-                yRadius: 1.3
-            ).fill()
-            let cone = NSBezierPath()
-            cone.move(to: NSPoint(x: 7.0, y: 13.4))
-            cone.line(to: NSPoint(x: 11.0, y: 13.4))
-            cone.line(to: NSPoint(x: 15.2, y: 4.4))
-            cone.line(to: NSPoint(x: 2.8, y: 4.4))
-            cone.close()
-            ink(0.45).setFill()
-            cone.fill()
-            ink(1.0).setFill()
-            NSBezierPath(ovalIn: NSRect(x: 2.0, y: 1.6, width: 14.0, height: 4.6)).fill()
-            return true
-        }
-        image.isTemplate = true
-        return image
-    }
-
     private func refreshMenu() {
         let (_, status) = remoteStatusLine()
-        statusMenuItem?.title = "● \(status)"
-        effectMenuItem?.title = "特效：\(effectName(presentation.effect))"
-        if let update = availableUpdate {
-            updateItem?.title = "有新版本 \(update.version)…"
-        } else {
-            updateItem?.title = "检查更新…"
-        }
-        let selected = EFFECTS.firstIndex(of: presentation.effect) ?? 0
-        for (index, item) in effectItems.enumerated() {
-            let state: NSControl.StateValue = index == selected ? .on : .off
-            if item.state != state {
-                item.state = state
-            }
-        }
+        menuBar?.refresh(
+            status: status,
+            effect: presentation.effect,
+            updateVersion: updates.availableUpdate?.version
+        )
     }
+
 
     // MARK: Panel
 
@@ -524,14 +336,14 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
         guard let panel else { return }
         let (color, text) = remoteStatusLine()
         panel.setStatus(color: color, text: text)
-        panel.setConnectButton(connected: remote != nil)
+        panel.setConnectButton(connected: remote.hasSession)
         panel.setEffect(presentation.effect)
         panel.setMessage(message)
         let elapsed = talkTimer.elapsed(now)
         panel.setElapsed(seconds: elapsed, running: elapsed != nil)
-        panel.setUpdateStatus(updateStatusLine())
-        panel.setPointerReadback(pointerReadbackText(), actual: pointerSpeedActual, original: pointerSpeedOriginal)
-        panel.setCountdown(countdown, now: now)
+        panel.setUpdateStatus(updates.statusLine())
+        panel.setPointerReadback(pointerReadbackText(), actual: remote.pointerSpeedActual, original: remote.pointerSpeedOriginal)
+        panel.setCountdown(countdown.currentState, now: now)
         if permissions {
             panel.setPermissions((0..<panelPermissions.count).map { permissionGranted(slot: $0) })
         }
@@ -544,48 +356,22 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
     }
 
     private func remoteStatusLine() -> (NSColor, String) {
-        switch remoteStatus {
-        case let .connected(transport):
-            let suffix: String
-            if let battery {
-                suffix = (1...3).contains(battery.status)
-                    ? " · 电量 \(battery.level)%（充电中）"
-                    : " · 电量 \(battery.level)%"
-            } else {
-                suffix = ""
-            }
-            return (.systemGreen, "\(transport)已连接\(suffix)")
-        case .connecting:
-            return (.systemOrange, "正在连接遥控器…")
-        case .reconnecting:
-            return (.systemOrange, "遥控器连接中断，正在自动重连…")
-        case .waiting:
-            if stoppingRemote { return (.systemOrange, "正在断开遥控器…") }
-            return autoReconnect ? (.systemOrange, "未找到遥控器，自动重试中") : (.secondaryLabelColor, "已断开遥控器")
-        }
+        RemoteStatusPresenter.line(
+            status: remote.status,
+            battery: remote.battery,
+            stoppingRemote: remote.isStopping,
+            autoReconnect: remote.autoReconnect
+        )
     }
 
-    private func speedText(_ raw: UInt16) -> String {
-        String(format: "%.2fx (%@)", rawToScale(raw), hex4(raw))
-    }
-
-    /// Readback line under the speed controls: what the hardware confirmed and
-    /// what it will be restored to.
     private func pointerReadbackText() -> String {
-        if case .connected = remoteStatus {} else {
-            return "连接遥控器后生效"
-        }
-        if pointerSpeedAvailable == false {
-            return "不可用：\(pointerSpeedNote ?? "设备未提供指针速度调节")"
-        }
-        guard let original = pointerSpeedOriginal, let actual = pointerSpeedActual else {
-            return "正在读取硬件速度…"
-        }
-        let originalText = speedText(original)
-        if actual == original {
-            return "硬件原值：\(originalText)"
-        }
-        return "硬件读回：\(speedText(actual)) · 退出恢复 \(originalText)"
+        RemoteStatusPresenter.pointerReadback(
+            status: remote.status,
+            available: remote.pointerSpeedAvailable,
+            note: remote.pointerSpeedNote,
+            original: remote.pointerSpeedOriginal,
+            actual: remote.pointerSpeedActual
+        )
     }
 
     private func permissionGranted(slot: Int) -> Bool {
@@ -596,653 +382,19 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
         }
     }
 
-    // MARK: Remote
-
-    private func startRemote() {
-        guard remote == nil, !closing, !stoppingRemote else { return }
-        remoteEpoch &+= 1
-        let epoch = remoteEpoch
-        do {
-            let worker = try RemoteWorker.start(
-                unrestored: unrestored,
-                pointerSpeed: settings.effectivePointerSpeedPreset
-            ) { [weak self] event in
-                // Every delivery checks its epoch, so a late event from an old
-                // session cannot touch the new one.
-                DispatchQueue.main.async {
-                    guard let self, self.remoteEpoch == epoch else { return }
-                    self.handleRemote(event)
-                }
-            }
-            remote = worker
-            setRemoteStatus(.connecting)
-        } catch let error {
-            scheduleReconnect(3.0)
-            if case .reconnecting = remoteStatus {} else {
-                setRemoteStatus(.waiting)
-            }
-            setMessage(errorMessage(error))
-        }
-    }
-
-    /// Invalidate late events before handing exclusive ownership to the cleanup queue.
-    private func stopRemote() {
-        guard let worker = remote, !stoppingRemote else { return }
-        stoppingRemote = true
-        remoteEpoch &+= 1
-        remote = nil
-        pageKeys = .native
-        presentation.setRemoteHeld(false)
-        setRemoteStatus(.waiting)
-        setMessage("正在断开遥控器并恢复设备设置…")
-        DispatchQueue.global(qos: .userInitiated).async {
-            let outcome = worker.stop()
-            DispatchQueue.main.async { [self] in
-                if outcome.timedOut {
-                    self.cleanupTimedOut = true
-                    self.setMessage("遥控器清理超时，暂缓重连。按键恢复记录已保留。")
-                    if self.closing { NSApplication.shared.reply(toApplicationShouldTerminate: true) }
-                    worker.whenFinished { [self] final in self.finishDisconnect(final) }
-                } else {
-                    self.finishDisconnect(outcome)
-                }
-            }
-        }
-    }
-
-    private func finishDisconnect(_ outcome: RemoteOutcome) {
-        stoppingRemote = false
-        unrestored = outcome.unrestored
-        cleanupTimedOut = false
-        if let error = outcome.error {
-            logStandardError("REMOTE STOP ERROR: \(error)")
-            setMessage("遥控器断开，设备恢复情况请核对。\(error)")
-        } else if !unrestored.isEmpty {
-            setMessage("部分按键尚未恢复，已保留恢复记录。")
-        } else if !autoReconnect {
-            setMessage("遥控器已断开，设备清理完成。")
-        }
-        if closing {
-            NSApplication.shared.reply(toApplicationShouldTerminate: true)
-            return
-        }
-        if autoReconnect { scheduleReconnect(2.0) }
-        setRemoteStatus(autoReconnect ? .reconnecting : .waiting)
-    }
-
-    private func setRemoteStatus(_ status: RemoteStatus) {
-        remoteStatus = status
-        if case .connected = status {} else {
-            battery = nil
-            pointerSpeedAvailable = nil
-            pointerSpeedOriginal = nil
-            pointerSpeedActual = nil
-            pointerSpeedNote = nil
-        }
-        refreshMenu()
-        refreshPanel(permissions: false)
-    }
-
-    private func handleRemote(_ event: RemoteEvent) {
-        guard !closing else { return }
-        switch event {
-        case let .connected(transport, warning, record):
-            // The worker sends the complete record, including leftovers it
-            // could not resolve. Keep it in memory too: the page-key takeover
-            // appends to this list.
-            unrestored = record
-            pointerSpeedAvailable = nil
-            pointerSpeedOriginal = nil
-            pointerSpeedActual = nil
-            pointerSpeedNote = nil
-            setRemoteStatus(.connected(transport))
-            setMessage(
-                "按住顶键显示特效，双击顶键切换。" + (warning ?? "")
-            )
-            // A setup that began without a remote may take the keys over now.
-            if pageKeys == .refused && countdown.wantsPageKeys() {
-                pageKeys = .native
-            }
-
-        case let .pageKeys(outcome, pageRecord):
-            // Replace only the short page-key entries, so a forced quit during
-            // setup is recoverable and no other control's original is dropped.
-            mergeRecord(record: &unrestored, cids: SHORT_PAGE_KEYS, entries: pageRecord)
-            switch outcome {
-            case .diverted: pageKeys = .diverted
-            case .refused: pageKeys = .refused
-            case .released: pageKeys = .native
-            }
-            tick()
-
-        case let .gesture(gesture):
-            logStandardError("REMOTE GESTURE \(gesture)")
-            switch gesture {
-            case .doubleClick:
-                cycleEffect()
-            case .nextHold:
-                let action = settings.nextHold
-                if holdAllowed(action) {
-                    performHold(action)
-                }
-            case .backHold:
-                let action = settings.backHold
-                if holdAllowed(action) {
-                    performHold(action)
-                }
-            case .nextShort:
-                adjustCountdown(1)
-            case .backShort:
-                adjustCountdown(-1)
-            }
-
-        case let .message(text):
-            setMessage(text)
-
-        case let .battery(level, status):
-            battery = (level, status)
-            refreshPanel(permissions: false)
-            refreshMenu()
-
-        case .pageTurn:
-            if presentation.hasBox() {
-                presentation.clearBox()
-                tick()
-            }
-
-        case let .vibrationFailed(reminder):
-            logStandardError("TIMER vibration failed for \(reminder)")
-            // Always already showed it when the timer fired.
-            if settings.screenReminder == .onVibrationFailure {
-                showToast(reminder)
-            }
-            setMessage("\(reminder)（振动失败）")
-
-        case let .topHeld(down):
-            let mouse = NSEvent.mouseLocation
-            let pointer = Point(x: Double(mouse.x), y: Double(mouse.y))
-            if down {
-                presentation.setRemoteHeld(true)
-                presentation.beginBox()
-            } else {
-                presentation.finishBox(pointer)
-                presentation.setRemoteHeld(false)
-            }
-            tick()
-            let visible = overlays?.overlays.filter { $0.shown }.count ?? 0
-            logStandardError(
-                "REMOTE TOP \(down ? "pressed" : "released") overlay_windows_visible=\(visible)"
-            )
-
-        case let .pointerSpeed(actual, original):
-            pointerSpeedAvailable = true
-            pointerSpeedNote = nil
-            pointerSpeedActual = actual
-            pointerSpeedOriginal = original
-            refreshPanel(permissions: false)
-
-        case let .pointerSpeedUnavailable(note):
-            pointerSpeedAvailable = false
-            pointerSpeedNote = note
-            pointerSpeedActual = nil
-            pointerSpeedOriginal = nil
-            refreshPanel(permissions: false)
-
-        case .disconnected:
-            stopRemote()
-            tick()
-        }
-    }
-
-    // MARK: Effects
-
-    private func setEffect(_ effect: Effect) {
-        // Every effect change drops a kept rectangle; it belonged to Box mode.
-        if presentation.effect != effect {
-            presentation.clearBox()
-        }
-        presentation.effect = effect
-        refreshPanel(permissions: false)
-        refreshMenu()
-    }
-
-    private func cycleEffect() {
-        let current = presentation.effect
-        guard let next = settings.nextEffect(current: current, magnifyAllowed: captureAllowed) else {
-            setMessage("双击切换没有可用特效：请在控制面板勾选；实时放大还需要屏幕录制权限。")
-            return
-        }
-        setEffect(next)
-        presentation.flash(now, seconds: switchFlashSeconds)
-        setMessage("双击切换：\(effectName(next))")
-        tick()
-    }
-
-    /// Magnifier needs screen recording; pixel zoom is skipped until granted.
-    @discardableResult
-    private func allowEffect(_ effect: Effect) -> Bool {
-        guard effect == .magnify else { return true }
-        let allowed = ensureScreenCapturePermission()
-        captureAllowed = allowed
-        if allowed { return true }
-        setMessage(
-            "请在系统设置 → 隐私与安全性 → 屏幕录制中允许\(orangeBeamAppName())，然后重新打开程序。聚光与激光无需此权限。"
-        )
-        showControls()
-        return false
-    }
-
-    private func previewEffect(_ effect: Effect) {
-        guard allowEffect(effect) else { return }
-        setEffect(effect)
-        presentation.preview(now, seconds: 10.0)
-        setMessage("移动鼠标查看效果；预览会在 10 秒后自动结束。")
-        tick()
-    }
-
-    /// Posting keys to another app needs Accessibility permission.
-    private func ensurePostAccess() -> Bool {
-        if CGPreflightPostEventAccess() || CGRequestPostEventAccess() {
-            return true
-        }
-        setMessage(
-            "长按翻页键发送快捷键需要“辅助功能”权限：系统设置 → 隐私与安全性 → 辅助功能，允许\(orangeBeamAppName())后重新打开程序。"
-        )
-        return false
-    }
-
-    private func performHold(_ action: HoldAction) {
-        switch action {
-        case .none:
-            break
-        case .countdown:
-            toggleCountdown()
-        case .blackScreen:
-            presentation.blackout.toggle()
-            setMessage(
-                presentation.blackout
-                    ? "屏幕已变黑；再次长按或 ⌃⌥⌘H 恢复。"
-                    : "屏幕已恢复。"
-            )
-            tick()
-        case .playFromCurrent, .endShow:
-            guard let app = NSWorkspace.shared.frontmostApplication else { return }
-            let bundle = app.bundleIdentifier ?? ""
-            // kVK codes: P=0x23, Return=0x24, Escape=0x35.
-            let shortcut: (key: CGKeyCode, flags: CGEventFlags)?
-            switch (action, bundle) {
-            case (.playFromCurrent, "com.apple.iWork.Keynote"):
-                shortcut = (0x23, [.maskAlternate, .maskCommand])
-            case (.playFromCurrent, "com.microsoft.Powerpoint"):
-                shortcut = (0x24, [.maskShift, .maskCommand])
-            case (.endShow, _):
-                shortcut = (0x35, [])
-            default:
-                shortcut = nil
-            }
-            guard let (key, flags) = shortcut else {
-                setMessage("“从当前页播放”目前支持 Keynote 和 PowerPoint；请先切换到演示文稿窗口。")
-                return
-            }
-            guard ensurePostAccess() else { return }
-            // Delivered directly to the frontmost app's event queue.
-            for down in [true, false] {
-                if let event = CGEvent(keyboardEventSource: nil, virtualKey: key, keyDown: down) {
-                    event.flags = flags
-                    event.postToPid(app.processIdentifier)
-                }
-            }
-            logStandardError("REMOTE ACTION \(action) sent to \(bundle)")
-            setMessage("\(action.label)：已发送到 \(bundle)")
-        }
-    }
-
-    // MARK: Talk timers
-
-    private func toggleTalkTimer() {
-        if talkTimer.elapsed(now) != nil {
-            talkTimer.stop()
-            setMessage("计时已停止。")
-        } else {
-            // The panel fields are authoritative when the panel has been opened.
-            if let panel {
-                do {
-                    settings.timers = try panel.parsedTimerMinutes()
-                } catch let error {
-                    setMessage(errorMessage(error))
-                    return
-                }
-            }
-            saveSettings()
-            if settings.timers.allSatisfy({ $0 == nil }) {
-                setMessage("请至少设定一个定时（分钟）。")
-                showControls()
-                return
-            }
-            talkTimer.start(now)
-            let list = settings.timers.compactMap { $0.map { "\($0) 分钟" } }
-            setMessage("计时开始：\(list.joined(separator: "、")) 时振动提醒。")
-            if remote == nil {
-                setMessage("计时开始，但遥控器未连接：到点只能在屏幕上提示。")
-            }
-        }
-        updateTimerUI()
-        refreshPanel(permissions: false)
-    }
-
-    private func updateTimerUI() {
-        let seconds = talkTimer.elapsed(now).map { UInt64($0) }
-        // Titles can change only with the whole second; otherwise skip the work.
-        if timerClock == seconds { return }
-        timerClock = seconds
-        let clock = seconds.map { String(format: "%02d:%02d", $0 / 60, $0 % 60) }
-        if let item = timerItem {
-            let title = clock.map { "停止计时（\($0)）" } ?? "开始计时"
-            if item.title != title {
-                item.title = title
-            }
-        }
-        if let button = statusItem?.button {
-            let status = clock.map { " \($0)" } ?? ""
-            if button.title != status {
-                button.title = status
-            }
-        }
-    }
-
-    private func checkTimers() {
-        let timers = settings.timers
-        let due = talkTimer.due(now, timers: timers)
-        for slot in due {
-            let minutes = timers[slot] ?? 0
-            let reminder = "⏱ 第 \(slot + 1) 个定时：\(minutes) 分钟"
-            let vibrated = remote.map { $0.vibrate(reminder: reminder) } ?? false
-            logStandardError("TIMER \(slot + 1) (\(minutes) min) due vibrated=\(vibrated)")
-            if settings.screenReminder.shows(vibrated: vibrated) {
-                showToast(reminder)
-            }
-            setMessage(
-                "第 \(slot + 1) 个定时到：\(minutes) 分钟"
-                    + (vibrated ? "，已振动。" : "（遥控器未连接，未振动）。")
-            )
-        }
-    }
-
-    // MARK: Countdown
-
-    /// Long press configured as the classroom countdown and the menu item share
-    /// this entry: idle starts setup, anything else returns to idle.
-    private func toggleCountdown() {
-        let before = countdown.wantsPageKeys()
-        countdown.toggle(now, lastMinutes: settings.countdownMinutes)
-        let after = countdown.wantsPageKeys()
-        if !before && after && pageKeys == .refused {
-            // A new setup retries a takeover the device refused last time.
-            pageKeys = .native
-        }
-        syncPageKeys()
-        refreshPanel(permissions: false)
-        tick()
-    }
-
-    /// Short page-key press during setup. Every other state ignores it, so the
-    /// same keys keep turning slides once the countdown runs.
-    private func adjustCountdown(_ delta: Int32) {
-        countdown.adjust(delta, now: now)
-        refreshPanel(permissions: false)
-        tick()
-    }
-
-    /// The emergency hide also ends setup or a running countdown, so the page
-    /// keys stop being diverted at the same moment.
-    private func cancelCountdown() {
-        countdown.cancel()
-        countdownOverlay.hide()
-        syncPageKeys()
-        refreshPanel(permissions: false)
-    }
-
-    /// The device thread diverts the short page keys exactly while setup asks
-    /// for them, so one change means one command.
-    private func syncPageKeys() {
-        let want = countdown.wantsPageKeys()
-        switch (want, pageKeys) {
-        case (true, .native):
-            let queued = remote.map { $0.setPageKeysDiverted(true) } ?? false
-            // Without a remote the setup still runs; only adjustment is lost.
-            pageKeys = queued ? .requesting : .refused
-        case (false, .requesting), (false, .diverted):
-            _ = remote?.setPageKeysDiverted(false)
-            pageKeys = .native
-        case (false, .refused):
-            pageKeys = .native
-        default:
-            break
-        }
-    }
-
-    private var adjustHint: AdjustHint {
-        switch pageKeys {
-        case .diverted: return .available
-        case .refused: return .unavailable
-        case .native, .requesting: return .pending
-        }
-    }
-
-    /// Advances the countdown, keeps the takeover in step and repaints panels.
-    private func updateCountdown(now: Double) {
-        if let change = countdown.tick(now, countsOvertime: countdownOverlay.countsOvertime) {
-            if case let .started(minutes) = change { countdownInitialSeconds = minutes * 60 }
-            countdownChanged(change)
-        }
-        syncPageKeys()
-        countdownOverlay.update(state: countdown, now: now, adjust: adjustHint)
-    }
-
-    private func countdownChanged(_ change: Change) {
-        switch change {
-        case let .started(minutes):
-            logStandardError("COUNTDOWN started minutes=\(minutes)")
-            if settings.countdownMinutes != minutes || settings.countdownSeconds != nil {
-                settings.countdownSeconds = nil
-                settings.countdownMinutes = minutes
-                saveSettings()
-            }
-        case .timeUp:
-            countdownOverlay.playEndSound()
-            let vibrated = remote.map { $0.vibrate(reminder: "⏰ 课堂倒计时：时间到") } ?? false
-            logStandardError("COUNTDOWN time up vibrated=\(vibrated)")
-            setMessage(
-                vibrated
-                    ? "课堂倒计时：时间到（已振动）。"
-                    : "课堂倒计时：时间到（遥控器未连接，未振动）。"
-            )
-        case .closed:
-            break
-        }
-    }
-
-    /// While the countdown is being set, the other hold key must do nothing: a
-    /// stray black screen or a closed show would surprise the presenter.
-    private func holdAllowed(_ action: HoldAction) -> Bool {
-        action == .countdown || !countdown.wantsPageKeys()
-    }
-
     // MARK: Hot keys
 
     private func hotkeyAction(_ id: UInt32) {
         guard id == HotkeyManager.emergencyHideID || id == HotkeyManager.escapeID else { return }
         presentation.hide()
         if id == HotkeyManager.emergencyHideID {
-            cancelCountdown()
+            countdown.cancel()
         }
         tick()
         setMessage("效果已隐藏。")
     }
 
-    // MARK: Toast
-
-    private func showToast(_ text: String) {
-        // The primary display (with the menu bar) is usually the presenter's
-        // laptop in extended mode; in mirrored mode the audience sees it too.
-        guard let screen = NSScreen.screens.first else { return }
-        let size = NSSize(width: 360.0, height: 64.0)
-        let frame = screen.frame
-        let origin = NSPoint(
-            x: frame.origin.x + frame.size.width - size.width - 24.0,
-            y: frame.origin.y + frame.size.height - size.height - 24.0
-        )
-        if toast == nil {
-            let panel = OverlayPanel(
-                contentRect: NSRect(origin: origin, size: size),
-                styleMask: [.borderless, .nonactivatingPanel],
-                backing: .buffered,
-                defer: true
-            )
-            panel.isReleasedWhenClosed = false
-            panel.isOpaque = false
-            panel.backgroundColor = NSColor(srgbRed: 0.1, green: 0.1, blue: 0.1, alpha: 0.85)
-            panel.hasShadow = true
-            panel.ignoresMouseEvents = true
-            panel.hidesOnDeactivate = false
-            // Above the black screen too, so a reminder is never hidden.
-            panel.level = overlayAboveScreenSaverLevel
-            panel.collectionBehavior = [
-                .canJoinAllSpaces,
-                .fullScreenAuxiliary,
-                .stationary,
-                .ignoresCycle,
-            ]
-            panel.animationBehavior = .none
-            let label = NSTextField(labelWithString: "")
-            label.font = NSFont.boldSystemFont(ofSize: 22.0)
-            label.textColor = .white
-            label.alignment = .center
-            label.frame = NSRect(x: 12.0, y: 16.0, width: size.width - 24.0, height: 32.0)
-            panel.contentView?.addSubview(label)
-            toast = (panel, label)
-        }
-        if let toast {
-            toast.label.stringValue = text
-            toast.panel.setFrameOrigin(origin)
-            toast.panel.orderFrontRegardless()
-        }
-        toastUntil = Date().addingTimeInterval(5.0)
-    }
-
-    // MARK: Updates
-
-    private func maybeCheckForUpdates() {
-        guard initialDemo == nil, !closing, !updateInFlight, Date() >= updateDueAt else { return }
-        // Never retry faster than the due period, whether the check never
-        // started or failed.
-        updateDueAt = Date().addingTimeInterval(UpdateChecker.duePeriod)
-        let due = settings.updateCheck.isDue(
-            lastCheck: settings.lastUpdateCheck,
-            now: UInt64(Date().timeIntervalSince1970)
-        )
-        if due {
-            _ = checkForUpdates(manual: false)
-        }
-    }
-
-    /// Manual checks report every outcome in an alert; scheduled ones only
-    /// announce a new version. False means a check was already running.
-    @discardableResult
-    private func checkForUpdates(manual: Bool) -> Bool {
-        if updateInFlight { return false }
-        updateInFlight = true
-        if manual {
-            setMessage("正在检查更新…")
-        }
-        let started = updateChecker.check(manual: manual) { [weak self] result in
-            self?.finishUpdateCheck(result, manual: manual)
-        }
-        if !started {
-            updateInFlight = false
-            return false
-        }
-        return true
-    }
-
-    private func finishUpdateCheck(
-        _ result: Result<UpdateChecker.Outcome, Error>,
-        manual: Bool
-    ) {
-        updateInFlight = false
-        updateDueAt = Date().addingTimeInterval(UpdateChecker.duePeriod)
-        switch result {
-        case let .failure(error):
-            let text = errorMessage(error)
-            logStandardError("UPDATE check failed: \(text)")
-            updateFailure = text
-            refreshMenu()
-            refreshPanel(permissions: false)
-            if manual {
-                _ = alert("检查更新失败", text, ["好"])
-            }
-        case let .success(outcome):
-            settings.lastUpdateCheck = UInt64(Date().timeIntervalSince1970)
-            saveSettings()
-            updateFailure = nil
-            availableUpdate = outcome.availableUpdate
-            refreshMenu()
-            refreshPanel(permissions: false)
-            switch outcome {
-            case let .upToDate(version):
-                if manual {
-                    setMessage("已是最新版本。")
-                    _ = alert("已是最新版本", "当前版本 \(version.asString)。", ["好"])
-                }
-            case let .available(version, release):
-                setMessage("发现新版本 \(version.asString)，可在菜单栏中查看。")
-                if manual {
-                    offerUpdate(version: version.asString, url: release.url)
-                }
-            }
-        }
-    }
-
-    private func updateMenuAction() {
-        if let known = availableUpdate {
-            offerUpdate(version: known.version, url: known.url)
-            return
-        }
-        if !checkForUpdates(manual: true) {
-            setMessage("正在检查更新，请稍候；结果会显示在菜单栏和本面板。")
-        }
-    }
-
-    private func offerUpdate(version: String, url: String) {
-        let current = UpdateChecker.packageVersion.asString
-        if UpdateChecker.installedWithHomebrew() {
-            let choice = alert(
-                "发现新版本 \(version)",
-                "当前版本 \(current)。通过 Homebrew 安装的，请在终端运行：\n\(UpdateChecker.brewUpgradeCommand)",
-                ["复制更新命令", "查看更新内容", "稍后"]
-            )
-            switch choice {
-            case 0:
-                let board = NSPasteboard.general
-                board.clearContents()
-                board.setString(UpdateChecker.brewUpgradeCommand, forType: .string)
-                setMessage("已复制：\(UpdateChecker.brewUpgradeCommand)")
-            case 1:
-                openURL(url)
-            default:
-                break
-            }
-        } else {
-            let choice = alert(
-                "发现新版本 \(version)",
-                "当前版本 \(current)。",
-                ["打开下载页", "稍后"]
-            )
-            if choice == 0 {
-                openURL(url.isEmpty ? UpdateChecker.releasesPage : url)
-            }
-        }
-    }
+    // MARK: Dialogs
 
     /// Modal alert; returns the index of the chosen button.
     private func alert(_ title: String, _ detail: String, _ buttons: [String]) -> Int {
@@ -1262,29 +414,10 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
         NSWorkspace.shared.open(url)
     }
 
-    /// Panel line: installed version and when the last check succeeded.
-    private func updateStatusLine() -> String {
-        let current = UpdateChecker.packageVersion.asString
-        let when: String
-        if let failure = updateFailure {
-            let first = failure.split(separator: "\n").first.map(String.init) ?? ""
-            when = "上次检查失败：\(first.trimmingCharacters(in: .whitespaces))"
-        } else if let last = settings.lastUpdateCheck {
-            let now = UInt64(Date().timeIntervalSince1970)
-            let days = (now > last ? now - last : 0) / 86_400
-            when = days == 0 ? "上次检查：今天" : "上次检查：\(days) 天前"
-        } else {
-            when = "尚未检查"
-        }
-        if let update = availableUpdate {
-            return "当前 \(current) · 有新版本 \(update.version)"
-        }
-        return "当前 \(current) · \(when)"
-    }
 
     // MARK: Menu and panel actions
 
-    @objc private func selectEffect(_ sender: NSMenuItem) {
+    @objc func selectEffect(_ sender: NSMenuItem) {
         let effect: Effect
         switch sender.tag {
         case 1: effect = .laser
@@ -1292,12 +425,12 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
         case 3: effect = .box
         default: effect = .spotlight
         }
-        guard allowEffect(effect) else { return }
-        setEffect(effect)
+        guard effects.allowEffect(effect) else { return }
+        effects.setEffect(effect)
         tick()
     }
 
-    @objc private func showControlsAction(_ sender: Any?) {
+    @objc func showControlsAction(_ sender: Any?) {
         showControls()
     }
 
@@ -1305,42 +438,34 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
         showControls()
     }
 
-    @objc private func toggleTimerMenu(_ sender: Any?) {
-        toggleTalkTimer()
+    @objc func toggleTimerMenu(_ sender: Any?) {
+        talkTimer.toggle()
     }
 
-    @objc private func toggleCountdownMenu(_ sender: Any?) {
+    @objc func toggleCountdownMenu(_ sender: Any?) {
         panelOpenCountdown()
     }
 
-    @objc private func checkUpdatesAction(_ sender: Any?) {
-        updateMenuAction()
+    @objc func checkUpdatesAction(_ sender: Any?) {
+        updates.menuAction()
     }
 
-    @objc private func quitAction(_ sender: Any?) {
+    @objc func quitAction(_ sender: Any?) {
         NSApplication.shared.terminate(nil)
     }
 
     // MARK: ControlPanelDelegate
 
     func panelConnectToggled() {
-        guard !stoppingRemote, !closing else { return }
-        if remote != nil {
-            // A manual disconnect must stick: without this the retry timer
-            // would reconnect on the next frame.
-            autoReconnect = false
-            stopRemote()
-        } else {
-            autoReconnect = true
-            startRemote()
-        }
+        guard !closing else { return }
+        remote.toggleConnection()
     }
 
     func panelCycleChanged(slot: Int, enabled: Bool) {
         guard EFFECTS.indices.contains(slot) else { return }
         if enabled && EFFECTS[slot] == .magnify {
             // Prompt now; the effect stays selected but is skipped until allowed.
-            allowEffect(.magnify)
+            effects.allowEffect(.magnify)
         }
         settings.cycle[slot] = enabled
         saveSettings()
@@ -1371,12 +496,12 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
     }
 
     func panelPreviewRequested() {
-        previewEffect(presentation.effect)
+        effects.previewEffect(presentation.effect)
     }
 
     func panelEffectSelected(_ effect: Effect) {
-        guard allowEffect(effect) else { return }
-        setEffect(effect)
+        guard effects.allowEffect(effect) else { return }
+        effects.setEffect(effect)
         tick()
     }
 
@@ -1393,7 +518,7 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
             settings.backHold = action
         }
         if action != .blackScreen && action != .none {
-            _ = ensurePostAccess()
+            _ = effects.ensurePostAccess()
         }
         saveSettings()
     }
@@ -1402,35 +527,16 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
         settings.screenReminder = mode
         saveSettings()
         if mode != .off {
-            showToast("⏱ 屏幕提醒示例：显示 5 秒")
+            toast.show("⏱ 屏幕提醒示例：显示 5 秒")
         }
     }
 
     func panelToggleTimer() {
-        toggleTalkTimer()
+        talkTimer.toggle()
     }
 
     func panelOpenCountdown() {
-        countdownOverlay.open(minutes: settings.countdownMinutes, seconds: settings.countdownSeconds)
-    }
-
-    private func refreshCountdown() {
-        updateCountdown(now: now)
-        refreshPanel(permissions: false)
-    }
-
-    private func startCountdown(seconds: UInt32) {
-        countdownInitialSeconds = seconds
-        countdown.restart(seconds: seconds, now: now)
-        if seconds % 60 == 0 {
-            countdownChanged(.started(seconds / 60))
-        } else if settings.countdownSeconds != seconds {
-            settings.countdownSeconds = seconds
-            saveSettings()
-        }
-        syncPageKeys()
-        refreshPanel(permissions: false)
-        tick()
+        countdown.openOverlay()
     }
 
     func panelPointerSpeedChanged(_ preset: PointerSpeedPreset) {
@@ -1439,7 +545,7 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
             settings.pointerSpeedCustom = clampSpeedPercent(percent)
         }
         saveSettings()
-        guard let remote else {
+        guard remote.hasSession else {
             setMessage("指针速度已保存；连接遥控器后生效。")
             refreshPanel(permissions: false)
             return
@@ -1466,18 +572,226 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
     }
 
     func panelCheckUpdates() {
-        updateMenuAction()
+        updates.menuAction()
     }
 
     func panelUpdateFrequencyChanged(_ mode: UpdateCheck) {
         settings.updateCheck = mode
         saveSettings()
         // Re-evaluate soon, so switching to a shorter interval takes effect.
-        updateDueAt = Date()
+        updates.rescheduleNow()
     }
 
     private func saveSettings() {
         do { try AppStorage.saveSettings(settings) }
         catch { setMessage("设置未能保存：\(errorMessage(error))") }
+    }
+}
+
+/// AppKit-side effects for the effect coordinator.
+extension AppController: EffectsEnvironment {
+    var effectsCurrentEffect: Effect { presentation.effect }
+
+    func effectsNextEffect(current: Effect, magnifyAllowed: Bool) -> Effect? {
+        settings.nextEffect(current: current, magnifyAllowed: magnifyAllowed)
+    }
+
+    func effectsApply(_ change: EffectsPresentationChange) {
+        switch change {
+        case .clearBox:
+            presentation.clearBox()
+        case let .select(effect):
+            presentation.effect = effect
+        case let .flash(seconds):
+            presentation.flash(now, seconds: seconds)
+        case let .preview(seconds):
+            presentation.preview(now, seconds: seconds)
+        case .hide:
+            presentation.hide()
+        }
+    }
+
+    func effectsToggleBlackout() -> Bool {
+        presentation.blackout.toggle()
+        return presentation.blackout
+    }
+
+    func effectsSetMessage(_ text: String) { setMessage(text) }
+    func effectsShowControls() { showControls() }
+
+    func effectsPresentationChanged() {
+        refreshPanel(permissions: false)
+        refreshMenu()
+    }
+
+    func effectsTick() { tick() }
+    func effectsToggleCountdown() { countdown.toggle() }
+}
+
+/// AppKit-side effects for the classroom clock coordinator.
+extension AppController: CountdownEnvironment {
+    var savedCountdownMinutes: UInt32 { settings.countdownMinutes }
+    var savedCountdownSeconds: UInt32? { settings.countdownSeconds }
+
+    func recordCountdownDuration(seconds: UInt32) {
+        if seconds % 60 == 0 {
+            let minutes = seconds / 60
+            if settings.countdownMinutes != minutes || settings.countdownSeconds != nil {
+                settings.countdownSeconds = nil
+                settings.countdownMinutes = minutes
+                saveSettings()
+            }
+        } else if settings.countdownSeconds != seconds {
+            settings.countdownSeconds = seconds
+            saveSettings()
+        }
+    }
+
+    func setCountdownMessage(_ text: String) { setMessage(text) }
+    func refreshCountdownPanel() { refreshPanel(permissions: false) }
+    func advanceCountdownFrame() { tick() }
+    func vibrateCountdown(_ reminder: String) -> Bool {
+        remote.vibrate(reminder: reminder)
+    }
+
+    func setPageKeysDiverted(_ divert: Bool) -> Bool {
+        remote.setPageKeysDiverted(divert)
+    }
+}
+
+/// AppKit-side effects for the presentation timer.
+extension AppController: TalkTimerEnvironment {
+    var talkTimerNow: Double { now }
+    var talkTimerRemoteConnected: Bool { remote.hasSession }
+    var talkTimerReminderMode: ScreenReminder { settings.screenReminder }
+
+    func panelTalkTimers() throws -> [UInt32?]? {
+        try panel?.parsedTimerMinutes()
+    }
+
+    func saveTalkTimers(_ timers: [UInt32?]) {
+        settings.timers = timers
+        saveSettings()
+    }
+
+    func setTalkTimerMessage(_ text: String) { setMessage(text) }
+    func showTalkTimerControls() { showControls() }
+    func vibrateTalkTimer(_ reminder: String) -> Bool {
+        remote.vibrate(reminder: reminder)
+    }
+    func showTalkTimerToast(_ text: String) { toast.show(text) }
+    func refreshTalkTimerPanel() { refreshPanel(permissions: false) }
+    func updateTalkTimerDisplay(seconds: UInt64?) {
+        menuBar?.setTimerElapsed(seconds: seconds)
+    }
+}
+
+/// AppKit-side effects for the update coordinator.
+extension AppController: UpdateEnvironment {
+    var updateClock: TimeInterval { now }
+    var updateIsDemo: Bool { initialDemo != nil }
+    var updateIsClosing: Bool { closing }
+    var updateLastCheck: UInt64? { settings.lastUpdateCheck }
+
+    func saveLastUpdateCheck(_ timestamp: UInt64) {
+        settings.lastUpdateCheck = timestamp
+        saveSettings()
+    }
+
+    func refreshUpdatePresentation() {
+        refreshMenu()
+        refreshPanel(permissions: false)
+    }
+
+    func setUpdateMessage(_ text: String) { setMessage(text) }
+    func updateAlert(title: String, detail: String, buttons: [String]) -> Int {
+        alert(title, detail, buttons)
+    }
+    func openUpdateURL(_ text: String) { openURL(text) }
+}
+
+/// AppKit-side effects for the remote session coordinator.
+extension AppController: RemoteSessionEnvironment {
+    var remoteIsClosing: Bool { closing }
+    var remoteIsDemo: Bool { initialDemo != nil }
+    var remotePointerSpeedPreset: PointerSpeedPreset { settings.effectivePointerSpeedPreset }
+
+    func remoteSetMessage(_ text: String) { setMessage(text) }
+    func remoteRefreshMenu() { refreshMenu() }
+    func remoteRefreshPanel() { refreshPanel(permissions: false) }
+    func remoteAdvanceFrame() { tick() }
+
+    func remoteConnected(transport: String, warning: String?) {
+        setMessage("按住顶键显示特效，双击顶键切换。" + (warning ?? ""))
+        // A setup that began without a remote may take the keys over now.
+        countdown.remoteConnected()
+    }
+
+    func remotePageKeysChanged(_ outcome: RemotePageKeysOutcome) {
+        countdown.pageKeysChanged(outcome)
+    }
+
+    func remoteGesture(_ gesture: RemoteGesture) {
+        logStandardError("REMOTE GESTURE \(gesture)")
+        switch gesture {
+        case .doubleClick:
+            effects.cycleEffect()
+        case .nextHold:
+            let action = settings.nextHold
+            if countdown.holdsAllowed(action) {
+                effects.performHold(action)
+            }
+        case .backHold:
+            let action = settings.backHold
+            if countdown.holdsAllowed(action) {
+                effects.performHold(action)
+            }
+        case .nextShort:
+            countdown.adjust(1)
+        case .backShort:
+            countdown.adjust(-1)
+        }
+    }
+
+    func remotePageTurn() {
+        if presentation.hasBox() {
+            presentation.clearBox()
+            tick()
+        }
+    }
+
+    func remoteVibrationFailed(_ reminder: String) {
+        logStandardError("TIMER vibration failed for \(reminder)")
+        // Always already showed it when the timer fired.
+        if settings.screenReminder == .onVibrationFailure {
+            toast.show(reminder)
+        }
+        setMessage("\(reminder)（振动失败）")
+    }
+
+    func remoteTopHeld(_ down: Bool) {
+        let mouse = NSEvent.mouseLocation
+        let pointer = Point(x: Double(mouse.x), y: Double(mouse.y))
+        if down {
+            presentation.setRemoteHeld(true)
+            presentation.beginBox()
+        } else {
+            presentation.finishBox(pointer)
+            presentation.setRemoteHeld(false)
+        }
+        tick()
+        let visible = overlays?.overlays.filter { $0.shown }.count ?? 0
+        logStandardError(
+            "REMOTE TOP \(down ? "pressed" : "released") overlay_windows_visible=\(visible)"
+        )
+    }
+
+    func remoteDidBeginDisconnect() {
+        countdown.resetPageKeys()
+        presentation.setRemoteHeld(false)
+    }
+
+    func remoteReplyToTermination() {
+        NSApplication.shared.reply(toApplicationShouldTerminate: true)
     }
 }

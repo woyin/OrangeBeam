@@ -15,8 +15,8 @@ let package = Package(
             name: "OrangeBeamCore",
             path: "Sources/OrangeBeamCore"
         ),
-        .executableTarget(
-            name: "OrangeBeamApp",
+        .target(
+            name: "OrangeBeamAppKit",
             dependencies: ["OrangeBeamCore"],
             path: "Sources/OrangeBeamApp",
             linkerSettings: [
@@ -31,9 +31,19 @@ let package = Package(
             ]
         ),
         .executableTarget(
+            name: "OrangeBeamApp",
+            dependencies: ["OrangeBeamAppKit"],
+            path: "Sources/OrangeBeamAppMain"
+        ),
+        .executableTarget(
             name: "OrangeBeamCoreTests",
             dependencies: ["OrangeBeamCore"],
             path: "Tests/OrangeBeamCoreTests"
+        ),
+        .executableTarget(
+            name: "OrangeBeamAppTests",
+            dependencies: ["OrangeBeamAppKit", "OrangeBeamCore"],
+            path: "Tests/OrangeBeamAppTests"
         ),
     ]
 )

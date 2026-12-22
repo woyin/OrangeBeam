@@ -226,6 +226,17 @@ final class UpdateChecker {
         }
     }
 
+    /// Delay the next scheduled evaluation. Used for the startup grace period
+    /// and after any finished check, including manual failures.
+    func deferNextCheck(now: TimeInterval, delay: TimeInterval = UpdateChecker.duePeriod) {
+        updateDueAt = now + delay
+    }
+
+    /// Re-evaluate the configured interval on the next frame.
+    func rescheduleNow() {
+        updateDueAt = 0
+    }
+
     /// Scheduled check, evaluated at most once per due period. Without a demo
     /// session, returns true when a request was started.
     @discardableResult

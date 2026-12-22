@@ -1,4 +1,5 @@
 import Foundation
+@testable import OrangeBeamAppKit
 import OrangeBeamCore
 
 /// Offline regression entry point. Uses the real worker/transport and never

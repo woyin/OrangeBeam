@@ -52,6 +52,7 @@
 
 ```sh
 swift run OrangeBeamCoreTests
+swift run OrangeBeamAppTests
 swift run orange-beam render-fixtures "$(mktemp -d)"
 sh scripts/bundle.sh
 sh scripts/check-cli.sh 'dist/Orange Beam.app/Contents/MacOS/orange-beam'
