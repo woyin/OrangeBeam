@@ -303,7 +303,102 @@ public enum VoiceDriverMode: String, CaseIterable, Codable, Identifiable {
     }
 }
 
-public struct VoiceInputSettings: Codable, Equatable {
+// Both settings files are unversioned in older releases. Never rewrite a newer schema.
+package protocol StoredSettings: Codable, Equatable {
+    static var defaultSettings: Self { get }
+    var enabled: Bool { get set }
+    func normalizedSettings() -> Self
+}
+
+private final class SettingsRecovery {
+    static let key = CodingUserInfoKey(rawValue: "settingsRecovery")!
+    var damaged = false
+}
+
+extension KeyedDecodingContainer {
+    func field<T: Decodable>(_ key: Key, in decoder: Decoder, default fallback: T) -> T {
+        guard contains(key) else { return fallback }
+        do { return try decode(T.self, forKey: key) }
+        catch {
+            (decoder.userInfo[SettingsRecovery.key] as? SettingsRecovery)?.damaged = true
+            return fallback
+        }
+    }
+}
+
+private enum SettingsFileError: LocalizedError {
+    case unsupportedVersion
+    var errorDescription: String? { "设置文件版本不受支持，已保留原文件" }
+}
+
+extension StoredSettings {
+    private static var disabled: Self {
+        var settings = defaultSettings
+        settings.enabled = false
+        return settings
+    }
+
+    private static func decodeSettings(_ data: Data) throws -> (value: Self, damaged: Bool) {
+        let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        guard let object, !object.isEmpty else { return (disabled, true) }
+        for key in ["schemaVersion", "version"] {
+            if let value = object[key], !["0", "1"].contains(String(describing: value)) {
+                throw SettingsFileError.unsupportedVersion
+            }
+        }
+        let decoder = JSONDecoder()
+        let recovery = SettingsRecovery()
+        decoder.userInfo[SettingsRecovery.key] = recovery
+        guard var value = try? decoder.decode(Self.self, from: data) else { return (disabled, true) }
+        if recovery.damaged { value.enabled = false }
+        return (value, recovery.damaged)
+    }
+
+    static func parseSettings(_ data: Data) -> Self {
+        (try? decodeSettings(data).value.normalizedSettings()) ?? disabled
+    }
+
+    private static func read(_ url: URL) throws -> Data? {
+        do { return try Data(contentsOf: url) }
+        catch CocoaError.fileReadNoSuchFile { return nil }
+    }
+
+    // Keep the original in place so a restart cannot mistake corruption for first launch.
+    private static func backup(_ data: Data, at url: URL) throws {
+        var index = 0
+        var target = url.appendingPathExtension("corrupt")
+        while let previous = try read(target) {
+            if previous == data { return }
+            index += 1
+            target = url.appendingPathExtension("corrupt-\(index)")
+        }
+        try data.write(to: target, options: .withoutOverwriting)
+    }
+
+    package static func load(from url: URL?) -> Self {
+        guard let url else { return disabled }
+        do {
+            guard let data = try read(url) else { return defaultSettings }
+            let (value, damaged) = try decodeSettings(data)
+            let normalized = value.normalizedSettings()
+            if damaged { try? backup(data, at: url) }
+            else if normalized != value { try? normalized.save(to: url) }
+            return normalized
+        } catch { return disabled }
+    }
+
+    package func save(to url: URL) throws {
+        if let existing = try Self.read(url), try Self.decodeSettings(existing).damaged {
+            try Self.backup(existing, at: url)
+        }
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        try encoder.encode(self).write(to: url, options: .atomic)
+    }
+}
+
+public struct VoiceInputSettings: StoredSettings {
     public var enabled: Bool
     public var tool: VoiceInputTool
     public var mode: VoiceInputMode
@@ -347,21 +442,21 @@ public struct VoiceInputSettings: Codable, Equatable {
         case deviceUID, outputLevelPercent, autoSwitchInputSource, targetInputSourceID
     }
 
-    /// Older voice-input.json files predate driverMode; decode them as the
-    /// existing-driver choice instead of resetting all voice settings.
     public init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        self.enabled = try container.decode(Bool.self, forKey: .enabled)
-        self.tool = try container.decode(VoiceInputTool.self, forKey: .tool)
-        self.mode = try container.decode(VoiceInputMode.self, forKey: .mode)
-        self.customStartShortcut = try container.decodeIfPresent(RemoteKeyShortcut.self, forKey: .customStartShortcut)
-        self.voiceKeyMode = try container.decode(VoiceKeyMode.self, forKey: .voiceKeyMode)
-        self.voiceCustomShortcut = try container.decodeIfPresent(RemoteKeyShortcut.self, forKey: .voiceCustomShortcut)
-        self.driverMode = try container.decodeIfPresent(VoiceDriverMode.self, forKey: .driverMode) ?? .existing
-        self.deviceUID = try container.decode(String.self, forKey: .deviceUID)
-        self.outputLevelPercent = VoiceInputSettings.clampLevel(try container.decode(Int.self, forKey: .outputLevelPercent))
-        self.autoSwitchInputSource = try container.decode(Bool.self, forKey: .autoSwitchInputSource)
-        self.targetInputSourceID = try container.decode(String.self, forKey: .targetInputSourceID)
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            enabled: c.field(.enabled, in: decoder, default: false),
+            tool: c.field(.tool, in: decoder, default: .other),
+            mode: c.field(.mode, in: decoder, default: .dictation),
+            customStartShortcut: c.field(.customStartShortcut, in: decoder, default: nil),
+            voiceKeyMode: c.field(.voiceKeyMode, in: decoder, default: .function),
+            voiceCustomShortcut: c.field(.voiceCustomShortcut, in: decoder, default: nil),
+            deviceUID: c.field(.deviceUID, in: decoder, default: ""),
+            outputLevelPercent: c.field(.outputLevelPercent, in: decoder, default: 100),
+            autoSwitchInputSource: c.field(.autoSwitchInputSource, in: decoder, default: false),
+            targetInputSourceID: c.field(.targetInputSourceID, in: decoder, default: ""),
+            driverMode: c.field(.driverMode, in: decoder, default: .existing)
+        )
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -391,13 +486,9 @@ public struct VoiceInputSettings: Codable, Equatable {
         return (try? encoder.encode(self)) ?? Data()
     }
 
-    public static func parse(_ data: Data) -> VoiceInputSettings {
-        guard var decoded = try? JSONDecoder().decode(VoiceInputSettings.self, from: data) else {
-            return .defaultSettings
-        }
-        decoded.outputLevelPercent = clampLevel(decoded.outputLevelPercent)
-        return decoded
-    }
+    public static func parse(_ data: Data) -> VoiceInputSettings { parseSettings(data) }
+
+    package func normalizedSettings() -> Self { self }
 
     public var requiresFunctionTap: Bool {
         tool == .typeless && voiceKeyMode == .function

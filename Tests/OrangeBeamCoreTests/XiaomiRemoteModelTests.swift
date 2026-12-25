@@ -2,6 +2,17 @@ import Foundation
 import OrangeBeamCore
 
 func runXiaomiRemoteModelTests() {
+    runTest("xiaomi_partial_settings") {
+        let profile = #"{"longPressMilliseconds":820,"bindings":{"ok":{"single":{"kind":"commandCopy"},"long":{"kind":"unknown"}},"up":42,"menu":{"double":{"kind":"commandPaste"}}}}"#
+        let settings = XiaomiRemoteSettings.parse(Data("{\"enabled\":false,\"profile\":\(profile)}".utf8))
+        checkEqual(settings.enabled, false)
+        checkEqual(settings.profile.longPressMilliseconds, 820)
+        checkEqual(settings.profile.binding(for: .ok), ButtonBinding(single: RemoteAction(kind: .commandCopy)))
+        checkEqual(settings.profile.binding(for: .menu).double.kind, .commandPaste)
+        checkEqual(XiaomiRemoteSettings.parse(Data(profile.utf8)), settings)
+        checkEqual(XiaomiRemoteSettings.parse(Data(#"{"version":99,"enabled":true}"#.utf8)).enabled, false)
+    }
+
     runTest("xiaomi_12_buttons_usage_and_default_action") {
         checkEqual(XiaomiButton.allCases.count, 12)
         let expected: [(XiaomiButton, UInt16, RemoteActionKind)] = [
@@ -187,7 +198,7 @@ func runXiaomiRemoteModelTests() {
         // 损坏 JSON 回退默认值
         let broken = Data("{not json".utf8)
         checkEqual(XiaomiRemoteProfile.parse(broken), .defaultProfile)
-        checkEqual(XiaomiRemoteSettings.parse(broken), .defaultSettings)
+        checkEqual(XiaomiRemoteSettings.parse(broken), XiaomiRemoteSettings(enabled: false))
 
         // normalized 补齐缺失按键、夹取时间参数
         var partial = XiaomiRemoteProfile(doubleClickMilliseconds: 10,

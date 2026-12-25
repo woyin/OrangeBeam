@@ -65,33 +65,21 @@ enum AppStorage {
     }
 
     static func loadXiaomiSettings() -> XiaomiRemoteSettings {
-        guard let url = xiaomiSettingsURL,
-              let data = try? Data(contentsOf: url)
-        else { return .defaultSettings }
-        let parsed = XiaomiRemoteSettings.parse(data)
-        if let raw = try? JSONDecoder().decode(XiaomiRemoteSettings.self, from: data), raw != parsed {
-            try? saveXiaomiSettings(parsed)
-        }
-        return parsed
+        XiaomiRemoteSettings.load(from: xiaomiSettingsURL)
     }
 
     static func saveXiaomiSettings(_ settings: XiaomiRemoteSettings) throws {
         guard let url = xiaomiSettingsURL else { throw MessageError("找不到小米遥控器设置目录") }
-        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try settings.jsonData().write(to: url, options: .atomic)
+        try settings.save(to: url)
     }
 
     static func loadVoiceSettings() -> VoiceInputSettings {
-        guard let url = voiceSettingsURL,
-              let data = try? Data(contentsOf: url)
-        else { return .defaultSettings }
-        return VoiceInputSettings.parse(data)
+        VoiceInputSettings.load(from: voiceSettingsURL)
     }
 
     static func saveVoiceSettings(_ settings: VoiceInputSettings) throws {
         guard let url = voiceSettingsURL else { throw MessageError("找不到语音输入设置目录") }
-        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try settings.jsonData().write(to: url, options: .atomic)
+        try settings.save(to: url)
     }
 
     static func loadUnrestored() -> Unrestored {

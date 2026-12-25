@@ -358,6 +358,14 @@ public struct ButtonBinding: Codable, Equatable {
         self.holdMode = holdMode
     }
 
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(single: c.field(.single, in: decoder, default: .disabled),
+                  double: c.field(.double, in: decoder, default: .disabled),
+                  long: c.field(.long, in: decoder, default: .disabled),
+                  holdMode: c.field(.holdMode, in: decoder, default: .once))
+    }
+
     public func action(for trigger: RemoteButtonTrigger) -> RemoteAction {
         switch trigger {
         case .singleClick: return single
@@ -408,6 +416,26 @@ public struct XiaomiRemoteProfile: Codable, Equatable {
         self.bindings = bindings
     }
 
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(doubleClickMilliseconds: c.field(.doubleClickMilliseconds, in: decoder, default: 300),
+                  longPressMilliseconds: c.field(.longPressMilliseconds, in: decoder, default: 550),
+                  repeatIntervalMilliseconds: c.field(.repeatIntervalMilliseconds, in: decoder, default: 100))
+        if c.contains(.bindings) {
+            let entries = try c.nestedContainer(keyedBy: BindingKey.self, forKey: .bindings)
+            for key in entries.allKeys {
+                bindings[key.stringValue] = entries.field(key, in: decoder, default: ButtonBinding())
+            }
+        }
+    }
+
+    private struct BindingKey: CodingKey {
+        let stringValue: String
+        var intValue: Int? { nil }
+        init(stringValue: String) { self.stringValue = stringValue }
+        init?(intValue: Int) { return nil }
+    }
+
     public static let defaultProfile: XiaomiRemoteProfile = {
         var bindings: [String: ButtonBinding] = [:]
         for button in XiaomiButton.allCases {
@@ -450,7 +478,7 @@ public struct XiaomiRemoteProfile: Codable, Equatable {
     }
 }
 
-public struct XiaomiRemoteSettings: Codable, Equatable {
+public struct XiaomiRemoteSettings: StoredSettings {
     public var enabled: Bool
     public var profile: XiaomiRemoteProfile
 
@@ -466,13 +494,20 @@ public struct XiaomiRemoteSettings: Codable, Equatable {
         return (try? encoder.encode(self)) ?? Data()
     }
 
-    public static func parse(_ data: Data) -> XiaomiRemoteSettings {
-        guard let decoded = try? JSONDecoder().decode(XiaomiRemoteSettings.self, from: data) else {
-            return .defaultSettings
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        enabled = c.field(.enabled, in: decoder, default: false)
+        if c.contains(.profile) {
+            profile = c.field(.profile, in: decoder, default: .defaultProfile)
+        } else {
+            profile = try XiaomiRemoteProfile(from: decoder)
         }
-        var result = decoded
-        result.profile = decoded.profile.normalized()
-        return result
+    }
+
+    public static func parse(_ data: Data) -> XiaomiRemoteSettings { parseSettings(data) }
+
+    package func normalizedSettings() -> Self {
+        Self(enabled: enabled, profile: profile.normalized())
     }
 }
 

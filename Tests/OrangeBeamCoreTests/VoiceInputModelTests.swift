@@ -2,6 +2,56 @@ import Foundation
 import OrangeBeamCore
 
 func runVoiceInputModelTests() {
+    runTest("settings_file_recovery") {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("voice-input.json")
+        checkEqual(VoiceInputSettings.load(from: url), .defaultSettings)
+        let broken = Data("{broken".utf8)
+        try broken.write(to: url)
+        checkEqual(VoiceInputSettings.load(from: url), VoiceInputSettings(enabled: false))
+        checkEqual(VoiceInputSettings.load(from: url).enabled, false)
+        let files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+        checkEqual(files.count, 2)
+        check(files.contains { $0.lastPathComponent != url.lastPathComponent && (try? Data(contentsOf: $0)) == broken })
+        let repaired = VoiceInputSettings(enabled: false, driverMode: .bundled)
+        try repaired.save(to: url)
+        checkEqual(VoiceInputSettings.load(from: url), repaired)
+        let empty = Data("{}".utf8)
+        try empty.write(to: url)
+        for _ in 0..<2 { checkEqual(VoiceInputSettings.load(from: url).enabled, false) }
+        let backups = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+        checkEqual(backups.count, 3)
+        check(backups.contains { $0.lastPathComponent != url.lastPathComponent && (try? Data(contentsOf: $0)) == empty })
+        let partial = Data(#"{"enabled":true,"driverMode":"bundled","tool":42}"#.utf8)
+        try partial.write(to: url)
+        checkEqual(VoiceInputSettings.load(from: url), VoiceInputSettings(enabled: false, driverMode: .bundled))
+        try repaired.save(to: url)
+        let saved = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+        checkEqual(saved.count, 4)
+        check(saved.contains { $0.lastPathComponent != url.lastPathComponent && (try? Data(contentsOf: $0)) == partial })
+
+        let future = Data(#"{"schemaVersion":99,"enabled":true,"extra":1}"#.utf8)
+        try future.write(to: url)
+        checkEqual(XiaomiRemoteSettings.load(from: url).enabled, false)
+        do {
+            try XiaomiRemoteSettings.defaultSettings.save(to: url)
+            check(false, "overwrote future settings")
+        } catch {
+            let original = try Data(contentsOf: url)
+            checkEqual(original, future)
+        }
+    }
+
+    runTest("voice_partial_settings") {
+        let partial = VoiceInputSettings.parse(Data(#"{"enabled":false,"driverMode":"bundled","deviceUID":"keep","mode":"unknown","outputLevelPercent":1234}"#.utf8))
+        checkEqual(partial, VoiceInputSettings(enabled: false, deviceUID: "keep", outputLevelPercent: 1000, driverMode: .bundled))
+        checkEqual(VoiceInputSettings.parse(Data(#"{"driverMode":"bundled"}"#.utf8)), VoiceInputSettings(enabled: false, driverMode: .bundled))
+        checkEqual(VoiceInputSettings.parse(Data(#"{"enabled":true,"tool":"typeless"}"#.utf8)), VoiceInputSettings(tool: .typeless))
+        checkEqual(VoiceInputSettings.parse(Data(#"{"enabled":true,"schemaVersion":99}"#.utf8)).enabled, false)
+    }
+
     runTest("voice_key_modes") {
         let expected: [(VoiceKeyMode, UInt16, UInt64, Bool, Bool)] = [
             (.function, 63, 0x800000, false, true),
@@ -263,9 +313,9 @@ func runVoiceInputModelTests() {
         checkEqual(legacyCustomMode.resolvedVoiceKey, nil)
 
         let broken = Data("{not valid json".utf8)
-        checkEqual(VoiceInputSettings.parse(broken), .defaultSettings)
+        checkEqual(VoiceInputSettings.parse(broken), VoiceInputSettings(enabled: false))
         let wrongShape = Data("{\"enabled\":\"yes\"}".utf8)
-        checkEqual(VoiceInputSettings.parse(wrongShape), .defaultSettings)
+        checkEqual(VoiceInputSettings.parse(wrongShape), VoiceInputSettings(enabled: false))
 
         // Clamp in init and parse.
         checkEqual(VoiceInputSettings(outputLevelPercent: -5).outputLevelPercent, 0)
