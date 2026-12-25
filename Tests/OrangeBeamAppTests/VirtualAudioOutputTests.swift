@@ -1,7 +1,28 @@
 import AppKit
+import AVFoundation
 import Foundation
 @testable import OrangeBeamAppKit
 import OrangeBeamCore
+
+private final class SimulatedPlayback: VirtualAudioPlayback {
+    var uid = "OrangeBeam2ch_UID"
+    var running = false
+    var playing = false
+    var starts = 0
+    var plays = 0
+    var samples: [Float] = []
+    var callbacks: [() -> Void] = []
+    func matches(_ device: AudioOutputDevice) -> Bool { running && device.uid == uid }
+    func bind(_ device: AudioOutputDevice) throws { starts += 1; running = true }
+    func play() { plays += 1; playing = true }
+    func flush() { playing = false }
+    func stop() { flush(); running = false }
+    func schedule(_ buffer: AVAudioPCMBuffer, completion: @escaping () -> Void) {
+        check(playing && running && uid == VirtualAudioOutput.bundledUID)
+        samples.append(buffer.floatChannelData![0][0])
+        callbacks.append(completion)
+    }
+}
 
 func runVirtualAudioOutputTests() {
     runTest("virtual audio output preferred device selection") {
@@ -25,7 +46,12 @@ func runVirtualAudioOutputTests() {
         let bundled = AudioOutputDevice(id: 6, uid: "OrangeBeam2ch_UID", name: "OrangeBeam 2ch")
         let bundledByName = AudioOutputDevice(id: 7, uid: "renamed", name: "OrangeBeam 2ch")
         checkEqual(VirtualAudioOutput.bundledDevice(from: [bundled, other]), bundled)
-        checkEqual(VirtualAudioOutput.bundledDevice(from: [bundledByName]), bundledByName)
+        checkEqual(VirtualAudioOutput.bundledDevice(from: [bundledByName]), nil)
+        checkEqual(VirtualAudioOutput.bundledDevice(from: [bundledByName, bundled]), bundled)
+        checkEqual(VirtualAudioOutput.preferredDevice(from: [miByName, blackHoleByUID]), blackHoleByUID)
+        checkEqual(VirtualAudioOutput.preferredDevice(from: [miByName, miByUID]), miByUID)
+        checkEqual(VirtualAudioOutput.targetDevice(from: [miByUID, blackHoleByUID], mode: .existing, deviceUID: blackHoleByUID.uid), blackHoleByUID)
+        checkEqual(VirtualAudioOutput.targetDevice(from: [miByUID], mode: .existing, deviceUID: blackHoleByUID.uid), nil)
         checkEqual(VirtualAudioOutput.bundledDevice(from: [other]), nil)
         checkEqual(VirtualAudioOutput.existingDevices(from: [other, blackHoleByName, miByUID]).map(\.uid),
                    ["MiRemoteV2ch_UID", "other-uid"])
@@ -44,6 +70,77 @@ func runVirtualAudioOutputTests() {
         checkEqual(VirtualAudioOutput.targetDevice(from: [other, bundled], mode: .existing, deviceUID: "OrangeBeam2ch_UID"), nil)
         checkEqual(VirtualAudioOutput.targetDevice(from: [other, blackHoleByName, bundled], mode: .bundled, deviceUID: "other-uid"), bundled)
         checkEqual(VirtualAudioOutput.targetDevice(from: [other, blackHoleByName], mode: .bundled, deviceUID: "other-uid"), nil)
+    }
+
+    runTest("verified route, bounded backlog and session isolation") {
+        let route = SimulatedPlayback()
+        let output = VirtualAudioOutput(makePlayback: { route })
+        let device = AudioOutputDevice(id: 1, uid: route.uid, name: "Renamed")
+        defer { output.stop() }
+        check(!output.beginSession())
+        route.uid = "speaker"
+        do {
+            try output.configure(device: device)
+            check(false, "wrong route accepted after start")
+        } catch { check(!output.isReady && route.plays == 0) }
+        route.uid = device.uid
+        do {
+            try output.configure(device: device)
+            try output.configure(device: device)
+        } catch { check(false, "simulation failed \(error)"); return }
+        checkEqual(route.starts, 2)
+        check(output.isReady && output.beginSession())
+        route.running = false
+        check(!output.isReady)
+        route.running = true
+        route.uid = "speaker"
+        let plays = route.plays
+        check(!output.isReady && output.beginSession())
+        for _ in 0..<1000 { output.enqueue(samples: [-1]) }
+        checkEqual(route.plays, plays)
+        check(route.samples.isEmpty && !route.playing)
+        check(output.beginSession())
+        for _ in 0..<1000 { output.enqueue(samples: [16384]) }
+        route.uid = device.uid
+        RunLoop.main.run(until: Date().addingTimeInterval(0.25))
+        check(output.isReady)
+        checkEqual(route.samples, Array(repeating: 0.5, count: VirtualAudioOutput.queueLimit))
+        output.enqueue(samples: [1])
+        checkEqual(route.callbacks.count, VirtualAudioOutput.queueLimit)
+        route.uid = "speaker"
+        output.enqueue(samples: [1])
+        check(!route.playing, "a full queue must not mask drift")
+        route.uid = device.uid
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        check(output.isReady)
+        let old = route.callbacks
+        check(output.beginSession())
+        output.enqueue(samples: [8192])
+        old.forEach { $0() }
+        var releases = 0
+        output.endSession { releases += 1 }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+        checkEqual(releases, 0)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.12))
+        checkEqual(releases, 1)
+        route.callbacks.last?()
+        output.enqueue(samples: [0])
+        checkEqual(route.samples.last, 0.25)
+        check(output.beginSession())
+        output.enqueue(samples: [1])
+        output.endSession { releases += 1 }
+        route.callbacks.last?()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+        checkEqual(releases, 2)
+        route.uid = "speaker"
+        check(output.beginSession())
+        output.enqueue(samples: [1])
+        output.stop()
+        let starts = route.starts
+        RunLoop.main.run(until: Date().addingTimeInterval(0.16))
+        checkEqual(route.starts, starts)
+        checkEqual(releases, 2)
+        check(!output.isReady && !output.beginSession())
     }
 
     runTest("virtual audio output level percent clamping") {

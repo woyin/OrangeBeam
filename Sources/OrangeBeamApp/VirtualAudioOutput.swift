@@ -27,27 +27,118 @@ enum VirtualAudioOutputError: Error, CustomStringConvertible {
     }
 }
 
+protocol VirtualAudioPlayback: AnyObject {
+    var playing: Bool { get }
+    func matches(_ device: AudioOutputDevice) -> Bool
+    func bind(_ device: AudioOutputDevice) throws
+    func play()
+    func flush()
+    func stop()
+    func schedule(_ buffer: AVAudioPCMBuffer, completion: @escaping () -> Void)
+}
+
+private final class EnginePlayback: VirtualAudioPlayback {
+    let engine = AVAudioEngine()
+    private let player = AVAudioPlayerNode()
+    var playing: Bool { player.isPlaying }
+
+    init() {
+        engine.attach(player)
+        engine.connect(player, to: engine.mainMixerNode, format: VirtualAudioOutput.format)
+    }
+
+    func matches(_ device: AudioOutputDevice) -> Bool {
+        engine.isRunning && currentOutputDeviceID(for: engine) == device.id &&
+            VirtualAudioOutput.stringProperty(device.id, selector: kAudioDevicePropertyDeviceUID) == device.uid
+    }
+
+    func play() { player.play() }
+    func flush() { player.stop() }
+    func stop() { flush(); engine.stop() }
+
+    func schedule(_ buffer: AVAudioPCMBuffer, completion: @escaping () -> Void) {
+        player.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { _ in completion() }
+    }
+
+    func bind(_ device: AudioOutputDevice) throws {
+        guard VirtualAudioOutput.stringProperty(device.id, selector: kAudioDevicePropertyDeviceUID) == device.uid else {
+            throw VirtualAudioOutputError.noDevice
+        }
+        guard let audioUnit = engine.outputNode.audioUnit else {
+            throw VirtualAudioOutputError.configureFailed("无法获取输出节点 AudioUnit")
+        }
+        var mutableDeviceID = device.id
+        let status = AudioUnitSetProperty(
+            audioUnit,
+            kAudioOutputUnitProperty_CurrentDevice,
+            kAudioUnitScope_Global,
+            0,
+            &mutableDeviceID,
+            UInt32(MemoryLayout<AudioDeviceID>.size)
+        )
+        guard status == noErr else {
+            throw VirtualAudioOutputError.configureFailed("设置输出设备失败（OSStatus \(status)）")
+        }
+
+        engine.prepare()
+        do {
+            try engine.start()
+        } catch {
+            engine.stop()
+            throw VirtualAudioOutputError.engineStartFailed(error.localizedDescription)
+        }
+    }
+
+    private func currentOutputDeviceID(for engine: AVAudioEngine) -> AudioDeviceID? {
+        guard let audioUnit = engine.outputNode.audioUnit else { return nil }
+        var deviceID = AudioDeviceID(kAudioObjectUnknown)
+        var dataSize = UInt32(MemoryLayout<AudioDeviceID>.size)
+        let status = AudioUnitGetProperty(
+            audioUnit,
+            kAudioOutputUnitProperty_CurrentDevice,
+            kAudioUnitScope_Global,
+            0,
+            &deviceID,
+            &dataSize
+        )
+        return status == noErr ? deviceID : nil
+    }
+
+}
+
 final class VirtualAudioOutput {
     static let preferredUIDs = ["MiRemoteV2ch_UID", "BlackHole2ch_UID"]
     static let preferredNames = ["MiRemoteV 2ch", "BlackHole 2ch"]
     static let bundledUID = "OrangeBeam2ch_UID"
     static let bundledName = "OrangeBeam 2ch"
-    static let existingUIDs = ["MiRemoteV2ch_UID", "BlackHole2ch_UID"]
-    static let existingNames = ["MiRemoteV 2ch", "BlackHole 2ch"]
-
-    private let stateLock = NSLock()
-    private var pendingEndSessionCompletions: [UUID: () -> Void] = [:]
-
-    private var engine: AVAudioEngine?
-    private var player: AVAudioPlayerNode?
-    private var format: AVAudioFormat?
+    fileprivate static let format = AVAudioFormat(standardFormatWithSampleRate: 16000, channels: 1)!
+    static let queueLimit = 24
+    private static let blockSize = 512
+    private let makePlayback: () -> VirtualAudioPlayback
+    private var playback: VirtualAudioPlayback?
+    private var target: AudioOutputDevice?
     private var configurationObserver: NSObjectProtocol?
     private var defaultOutputListener: AudioObjectPropertyListenerBlock?
-    private var configuredDeviceID: AudioDeviceID?
     private var restartWorkItem: DispatchWorkItem?
     private var restartAttempts = 0
     private var outputWatchdog: Timer?
-    private(set) var isReady = false
+
+    // BLE, route events and all queue mutations run on the main thread.
+    private var generation = 0
+    private var accepting = false
+    private var pending: [AVAudioPCMBuffer] = []
+    private var pool: [AVAudioPCMBuffer] = []
+    private var scheduled = 0
+    private var releases: [UUID: () -> Void] = [:]
+
+    init(makePlayback: @escaping () -> VirtualAudioPlayback = { EnginePlayback() }) {
+        self.makePlayback = makePlayback
+    }
+
+    var isReady: Bool {
+        guard let playback, let target else { return false }
+        return playback.playing && playback.matches(target)
+    }
 
     var levelPercent: Int = 100 {
         didSet {
@@ -99,11 +190,11 @@ final class VirtualAudioOutput {
     }
 
     static func isBundledDevice(_ device: AudioOutputDevice) -> Bool {
-        device.uid == bundledUID || device.name == bundledName
+        device.uid == bundledUID
     }
 
     static func isExistingVirtualDevice(_ device: AudioOutputDevice) -> Bool {
-        existingUIDs.contains(device.uid) || existingNames.contains(device.name)
+        !device.uid.isEmpty && !isBundledDevice(device) && (preferredUIDs.contains(device.uid) || preferredNames.contains(device.name))
     }
 
     static func bundledDevice(from devices: [AudioOutputDevice]) -> AudioOutputDevice? {
@@ -151,19 +242,12 @@ final class VirtualAudioOutput {
     }
 
     static func preferredDevice(from devices: [AudioOutputDevice]) -> AudioOutputDevice? {
-        if let match = devices.first(where: { $0.uid == "MiRemoteV2ch_UID" || $0.name == "MiRemoteV 2ch" }) {
-            return match
-        }
-        if let match = devices.first(where: { $0.uid == "BlackHole2ch_UID" || $0.name == "BlackHole 2ch" }) {
-            return match
-        }
-        return nil
+        existingDevices(from: devices).first
     }
 
     private static func existingPriority(_ device: AudioOutputDevice) -> Int {
-        if device.uid == "MiRemoteV2ch_UID" || device.name == "MiRemoteV 2ch" { return 0 }
-        if device.uid == "BlackHole2ch_UID" || device.name == "BlackHole 2ch" { return 1 }
-        return 2
+        if let index = preferredUIDs.firstIndex(of: device.uid) { return index }
+        return preferredUIDs.count + (preferredNames.firstIndex(of: device.name) ?? preferredNames.count)
     }
 
     private static func deviceHasOutputStreams(_ deviceID: AudioDeviceID) -> Bool {
@@ -177,7 +261,7 @@ final class VirtualAudioOutput {
         return status == noErr && dataSize > 0
     }
 
-    private static func stringProperty(_ objectID: AudioObjectID, selector: AudioObjectPropertySelector) -> String? {
+    fileprivate static func stringProperty(_ objectID: AudioObjectID, selector: AudioObjectPropertySelector) -> String? {
         var address = AudioObjectPropertyAddress(
             mSelector: selector,
             mScope: kAudioObjectPropertyScopeGlobal,
@@ -193,89 +277,94 @@ final class VirtualAudioOutput {
     }
 
     func configure(deviceID: AudioDeviceID) throws {
-        stop()
-
-        let newEngine = AVAudioEngine()
-        let newPlayer = AVAudioPlayerNode()
-        guard let newFormat = AVAudioFormat(
-            commonFormat: .pcmFormatFloat32,
-            sampleRate: 16000,
-            channels: 1,
-            interleaved: false
-        ) else {
-            throw VirtualAudioOutputError.configureFailed("无法创建 16 kHz 单声道音频格式")
+        guard let device = Self.outputDevices().first(where: { $0.id == deviceID }) else {
+            stop()
+            throw VirtualAudioOutputError.noDevice
         }
-
-        newEngine.attach(newPlayer)
-        newEngine.connect(newPlayer, to: newEngine.mainMixerNode, format: newFormat)
-
-        guard let audioUnit = newEngine.outputNode.audioUnit else {
-            throw VirtualAudioOutputError.configureFailed("无法获取输出节点 AudioUnit")
-        }
-        var mutableDeviceID = deviceID
-        let status = AudioUnitSetProperty(
-            audioUnit,
-            kAudioOutputUnitProperty_CurrentDevice,
-            kAudioUnitScope_Global,
-            0,
-            &mutableDeviceID,
-            UInt32(MemoryLayout<AudioDeviceID>.size)
-        )
-        guard status == noErr else {
-            throw VirtualAudioOutputError.configureFailed("设置输出设备失败（OSStatus \(status)）")
-        }
-
-        newEngine.prepare()
-        do {
-            try newEngine.start()
-        } catch {
-            newEngine.stop()
-            throw VirtualAudioOutputError.engineStartFailed(error.localizedDescription)
-        }
-        newPlayer.play()
-        restartAttempts = 0
-
-        engine = newEngine
-        player = newPlayer
-        format = newFormat
-        configuredDeviceID = deviceID
-        isReady = true
-        // AVAudioEngine stops itself when CoreAudio reports a configuration
-        // change (for example when Bluetooth audio routing settles). Rebuild
-        // the output engine so decoded remote speech keeps reaching the
-        // virtual device instead of silently going to a stopped player.
-        configurationObserver = NotificationCenter.default.addObserver(
-            forName: .AVAudioEngineConfigurationChange,
-            object: newEngine,
-            queue: .main
-        ) { [weak self] _ in
-            self?.restartAfterConfigurationChange()
-        }
-        installDefaultOutputListener()
-        startOutputWatchdog()
+        try configure(device: device)
     }
 
-    private func startOutputWatchdog() {
-        outputWatchdog?.invalidate()
-        let timer = Timer(timeInterval: 2.0, repeats: true) { [weak self] _ in
+    func configure(device: AudioOutputDevice) throws {
+        let output: VirtualAudioPlayback
+        let reuse = target?.uid == device.uid && target?.id == device.id
+        if reuse, let playback {
+            if isReady { return }
+            restartWorkItem?.cancel()
+            restartWorkItem = nil
+            resetQueue()
+            playback.stop()
+            output = playback
+        } else {
+            stop()
+            guard Self.isBundledDevice(device) || Self.isExistingVirtualDevice(device) else {
+                throw VirtualAudioOutputError.noDevice
+            }
+            output = makePlayback()
+            playback = output
+            target = device
+        }
+        do {
+            try output.bind(device)
+            guard resumeIfBound() else { throw VirtualAudioOutputError.noDevice }
+            restartAttempts = 0
+        } catch {
+            stop()
+            throw error
+        }
+        if reuse { return }
+        guard let backend = output as? EnginePlayback else { return }
+        configurationObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange, object: backend.engine, queue: .main
+        ) { [weak self] _ in self?.checkOutputHealth() }
+        installDefaultOutputListener()
+        let timer = Timer(timeInterval: 2, repeats: true) { [weak self] _ in
+            self?.restartAttempts = 0
             self?.checkOutputHealth()
         }
         RunLoop.main.add(timer, forMode: .common)
         outputWatchdog = timer
     }
 
+    private func resumeIfBound() -> Bool {
+        guard let playback, let target, playback.matches(target) else { return false }
+        if !playback.playing { playback.play() }
+        return isReady
+    }
+
     private func checkOutputHealth() {
-        guard isReady, let engine, let targetDeviceID = configuredDeviceID else { return }
-        if engine.isRunning, currentOutputDeviceID(for: engine) == targetDeviceID {
-            if let player, !player.isPlaying {
-                player.play()
-            }
+        guard restartWorkItem == nil, playback != nil else { return }
+        if !resumeIfBound() { recover() }
+    }
+
+    private func recover() {
+        guard let playback, restartWorkItem == nil else { return }
+        // Silence immediately, before the debounce interval. Never replay submitted blocks.
+        generation += 1
+        scheduled = 0
+        playback.stop()
+        guard restartAttempts < 5 else {
+            pending.removeAll(keepingCapacity: true)
             return
         }
-        if restartAttempts >= 5 {
-            restartAttempts = 0
+        let item = DispatchWorkItem { [weak self] in
+            guard let self, let output = self.playback, let target = self.target else { return }
+            self.restartAttempts += 1
+            do { try output.bind(target) } catch {
+                logStandardError("AUDIO voice output restart failed: \(error)")
+                self.restartWorkItem = nil
+                self.recover()
+                return
+            }
+            self.restartWorkItem = nil
+            guard self.resumeIfBound() else { self.recover(); return }
+            self.restartAttempts = 0
+            while !self.pending.isEmpty && self.isReady {
+                self.schedule(self.pending.removeFirst())
+            }
+            if !self.pending.isEmpty { self.recover() }
         }
-        restartAfterConfigurationChange()
+        restartWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(120), execute: item)
     }
 
     private func installDefaultOutputListener() {
@@ -286,7 +375,7 @@ final class VirtualAudioOutput {
             mElement: kAudioObjectPropertyElementMain
         )
         let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-            self?.restartAfterConfigurationChange()
+            self?.checkOutputHealth()
         }
         let status = AudioObjectAddPropertyListenerBlock(
             AudioObjectID(kAudioObjectSystemObject),
@@ -315,118 +404,71 @@ final class VirtualAudioOutput {
         defaultOutputListener = nil
     }
 
-    private func currentOutputDeviceID(for engine: AVAudioEngine) -> AudioDeviceID? {
-        guard let audioUnit = engine.outputNode.audioUnit else { return nil }
-        var deviceID = AudioDeviceID(kAudioObjectUnknown)
-        var dataSize = UInt32(MemoryLayout<AudioDeviceID>.size)
-        let status = AudioUnitGetProperty(
-            audioUnit,
-            kAudioOutputUnitProperty_CurrentDevice,
-            kAudioUnitScope_Global,
-            0,
-            &deviceID,
-            &dataSize
-        )
-        return status == noErr ? deviceID : nil
+    @discardableResult
+    func beginSession() -> Bool {
+        guard let playback else { return false }
+        resetQueue()
+        playback.flush()
+        finishReleases()
+        checkOutputHealth()
+        accepting = isReady || restartWorkItem != nil
+        return accepting
     }
 
-    private func restartAfterConfigurationChange() {
-        guard let engine, let targetDeviceID = configuredDeviceID else { return }
-        if engine.isRunning, currentOutputDeviceID(for: engine) == targetDeviceID {
-            restartAttempts = 0
-            player?.play()
-            return
-        }
-        restartWorkItem?.cancel()
-        let item = DispatchWorkItem { [weak self] in
-            guard let self, let engine = self.engine, let targetDeviceID = self.configuredDeviceID else { return }
-            if engine.isRunning, self.currentOutputDeviceID(for: engine) == targetDeviceID {
-                self.restartAttempts = 0
-                self.player?.play()
-                return
-            }
-            guard self.restartAttempts < 5 else {
-                logStandardError("AUDIO voice output is still not bound to device \(targetDeviceID) after configuration changes")
-                return
-            }
-            self.restartAttempts += 1
-            logStandardError("AUDIO voice output configuration changed; rebinding engine to device \(targetDeviceID)")
-
-            if engine.isRunning {
-                engine.stop()
-            }
-            guard let audioUnit = engine.outputNode.audioUnit else {
-                logStandardError("AUDIO voice output has no AudioUnit after configuration change")
-                return
-            }
-            var deviceID = targetDeviceID
-            let status = AudioUnitSetProperty(
-                audioUnit,
-                kAudioOutputUnitProperty_CurrentDevice,
-                kAudioUnitScope_Global,
-                0,
-                &deviceID,
-                UInt32(MemoryLayout<AudioDeviceID>.size)
-            )
-            guard status == noErr else {
-                logStandardError("AUDIO voice output rebind failed (OSStatus \(status))")
-                return
-            }
-            do {
-                engine.prepare()
-                try engine.start()
-                self.player?.play()
-                logStandardError("AUDIO voice output rebound to device \(targetDeviceID)")
-                DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
-                    guard let self,
-                          self.engine === engine,
-                          engine.isRunning,
-                          self.currentOutputDeviceID(for: engine) == targetDeviceID else { return }
-                    self.restartAttempts = 0
-                }
-            } catch {
-                logStandardError("AUDIO voice output restart failed: \(error)")
-            }
-        }
-        restartWorkItem = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: item)
-    }
-
-    // Discard stale queued audio even if the engine still reports running.
-    func beginSession() {
-        guard let player else { return }
-        player.stop()
-        if let engine, engine.isRunning, currentOutputDeviceID(for: engine) == configuredDeviceID {
-            player.play()
-        } else {
-            restartAfterConfigurationChange()
-        }
+    private func resetQueue() {
+        generation += 1
+        scheduled = 0
+        pending.removeAll(keepingCapacity: true)
+        accepting = false
     }
 
     func enqueue(samples: [Int16]) {
-        guard isReady, let player, let format, !samples.isEmpty else {
-            return
+        guard accepting, !samples.isEmpty else { return }
+        if scheduled == Self.queueLimit && !isReady { recover() }
+        if restartAttempts >= 5 && restartWorkItem == nil { return }
+        var rest = samples[...]
+        while !rest.isEmpty && scheduled + pending.count < Self.queueLimit {
+            let chunk = rest.prefix(Self.blockSize)
+            submit(chunk, tone: false)
+            rest = rest.dropFirst(chunk.count)
         }
-        if !player.isPlaying {
-            player.play()
-        }
-        guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(samples.count)) else {
-            return
-        }
+    }
+
+    private func submit(_ samples: ArraySlice<Int16>, tone: Bool) {
+        guard !samples.isEmpty, scheduled + pending.count < Self.queueLimit else { return }
+        let capacity = AVAudioFrameCount(tone ? samples.count : Self.blockSize)
+        guard let buffer = (tone ? nil : pool.popLast()) ?? AVAudioPCMBuffer(pcmFormat: Self.format, frameCapacity: capacity),
+              let channel = buffer.floatChannelData?[0] else { return }
         buffer.frameLength = AVAudioFrameCount(samples.count)
-        guard let channel = buffer.floatChannelData?[0] else { return }
-
-        let scale = Float(levelPercent) / 100.0
+        let scale = Float(levelPercent) / 100 / 32768
         for (index, sample) in samples.enumerated() {
-            let value = Float(sample) / 32768.0 * scale
-            channel[index] = min(max(value, -1.0), 1.0)
+            channel[index] = min(max(Float(sample) * scale, -1), 1)
         }
+        if isReady {
+            schedule(buffer)
+        } else {
+            recover()
+            if !tone && restartWorkItem != nil { pending.append(buffer) }
+        }
+    }
 
-        player.scheduleBuffer(buffer, at: nil, options: [])
+    private func schedule(_ buffer: AVAudioPCMBuffer) {
+        let token = generation
+        scheduled += 1
+        playback?.schedule(buffer) { [weak self] in
+            DispatchQueue.main.async {
+                guard let self, token == self.generation else { return }
+                self.scheduled -= 1
+                if buffer.frameCapacity == Self.blockSize && self.pool.count < Self.queueLimit {
+                    self.pool.append(buffer)
+                }
+                if self.scheduled == 0 { self.finishReleases() }
+            }
+        }
     }
 
     func playTestTone(duration: Double = 1.0) {
-        guard duration > 0 else { return }
+        guard duration > 0, duration <= 10, isReady else { return }
         let sampleRate = 16000.0
         let frameCount = Int(duration * sampleRate)
         var samples = [Int16]()
@@ -437,48 +479,36 @@ final class VirtualAudioOutput {
             let value = sin(phase) * amplitude * 32767.0
             samples.append(Int16(value.rounded()))
         }
-        enqueue(samples: samples)
+        submit(samples[...], tone: true)
     }
 
     func endSession(completion: @escaping () -> Void) {
-        guard isReady, let player, let format else {
-            DispatchQueue.main.async {
-                completion()
-            }
+        accepting = false
+        pending.removeAll(keepingCapacity: true)
+        guard scheduled > 0, isReady else {
+            if scheduled > 0 { recover() }
+            DispatchQueue.main.async(execute: completion)
             return
         }
-        guard let silence = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 1) else {
-            DispatchQueue.main.async {
-                completion()
-            }
-            return
-        }
-        silence.frameLength = 1
-        if let channel = silence.floatChannelData?[0] {
-            channel[0] = 0
-        }
-
         let id = UUID()
-        stateLock.lock()
-        pendingEndSessionCompletions[id] = completion
-        stateLock.unlock()
-
-        player.scheduleBuffer(silence, at: nil, options: [], completionCallbackType: .dataPlayedBack) { [weak self] _ in
-            DispatchQueue.main.async {
-                self?.finishEndSession(id)
-            }
-        }
+        let token = generation
+        releases[id] = completion
         // Bound key-up latency even if CoreAudio never reports playback.
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(100)) { [weak self] in
-            self?.finishEndSession(id)
+            guard let self, let release = self.releases.removeValue(forKey: id) else { return }
+            release()
+            if token == self.generation && self.scheduled > 0 {
+                self.resetQueue()
+                self.playback?.flush()
+                self.checkOutputHealth()
+            }
         }
     }
 
-    private func finishEndSession(_ id: UUID) {
-        stateLock.lock()
-        let completion = pendingEndSessionCompletions.removeValue(forKey: id)
-        stateLock.unlock()
-        completion?()
+    private func finishReleases() {
+        let completions = releases.values
+        releases.removeAll()
+        for completion in completions { completion() }
     }
 
     func stop() {
@@ -492,21 +522,10 @@ final class VirtualAudioOutput {
             self.configurationObserver = nil
         }
         removeDefaultOutputListener()
-        configuredDeviceID = nil
-        isReady = false
-        player?.stop()
-        engine?.stop()
-        player = nil
-        engine = nil
-        format = nil
-
-        stateLock.lock()
-        let completions = Array(pendingEndSessionCompletions.values)
-        pendingEndSessionCompletions.removeAll()
-        stateLock.unlock()
-
-        for completion in completions {
-            completion()
-        }
+        resetQueue()
+        target = nil
+        playback?.stop()
+        playback = nil
+        finishReleases()
     }
 }
