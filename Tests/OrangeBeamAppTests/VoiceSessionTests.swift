@@ -98,13 +98,29 @@ func runVoiceSessionTests() {
         voice.checkAudioWatchdog()
         checkEqual(rig.closed, 1)
         voice.handleVoiceKey(pressed: true)
-        rig.stopBLE(2)
-        voice.xiaomiBLE(rig.sender, didStopVoice: .remoteRelease)
-        check(rig.tails.isEmpty && rig.pcm.isEmpty)
+        rig.stopBLE(2) // Late tagged stop for the expired pre-roll is ignored.
+        check(rig.tails.isEmpty)
+        voice.xiaomiBLE(rig.sender, didStopVoice: .remoteRelease) // Untagged stop still ends an ownerless press.
+        checkEqual(rig.tails.count, 1)
+        check(rig.pcm.isEmpty)
+        rig.tails.last?()
         rig.time = 1.81
         voice.checkAudioWatchdog()
         checkEqual(rig.keys, [true, false])
-        checkEqual(rig.closed, 2)
+        checkEqual(rig.closed, 1)
+    }
+
+    runTest("ownerless recording ends on untagged remote stop without stuck key") {
+        let rig = VoiceRig()
+        let voice = rig.voice
+        voice.handleVoiceKey(pressed: true) // HID down before any BLE start: owner is nil.
+        voice.xiaomiBLE(rig.sender, didStopVoice: .remoteRelease)
+        checkEqual(rig.tails.count, 1)
+        rig.tails.first?()
+        checkEqual(rig.keys, [true, false])
+        rig.time = 1.6
+        voice.checkAudioWatchdog()
+        checkEqual(rig.tails.count, 1)
     }
 
     runTest("watchdog tracks PCM activity and preserves manual input source changes") {

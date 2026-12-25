@@ -120,18 +120,27 @@ final class XiaomiHIDMappingManager {
     }
 
     func recoverLeftovers() {
-        guard let boot = currentBootSession(), var record = loadRecord(for: boot),
-              !record.originalsByRegistryID.isEmpty else { return }
+        guard let boot = currentBootSession() else {
+            logger("HID mapping: recovery skipped: boot session unavailable")
+            return
+        }
+        guard var record = loadRecord(for: boot), !record.originalsByRegistryID.isEmpty else { return }
         var changed = false
         for service in targetServices() {
             let key = service.key
-            guard let originals = record.originalsByRegistryID[key], let current = service.read() else { continue }
+            guard let originals = record.originalsByRegistryID[key] else { continue }
+            guard let current = service.read() else {
+                logger("HID mapping: recovery skipped service: unreadable snapshot")
+                continue
+            }
             let restored = XiaomiHIDMappingPolicy.restoring(
                 current: current, originals: originals, ownedSources: record.sources(for: key)
             )
             if normalized(restored) == normalized(current) || writeMappings(restored, to: service) {
                 record.setRecovery(for: key, sources: [], originals: [])
                 changed = true
+            } else {
+                logger("HID mapping: recovery write failed for service")
             }
         }
         if changed { finish(record) }
@@ -210,12 +219,18 @@ final class XiaomiHIDMappingManager {
     }
 
     private func loadRecord(for boot: String) -> XiaomiHIDRecoveryRecord? {
-        guard let url = recoveryURL else { return nil }
+        guard let url = recoveryURL else {
+            logger("HID mapping: cannot load recovery record: no storage location")
+            return nil
+        }
         var record = XiaomiHIDRecoveryRecord(bootSession: boot)
         do {
             let data = try Data(contentsOf: url)
             record = try JSONDecoder().decode(XiaomiHIDRecoveryRecord.self, from: data)
-            guard record.isValidForRecovery else { return nil }
+            guard record.isValidForRecovery else {
+                logger("HID mapping: recovery record rejected: failed validation")
+                return nil
+            }
             if record.bootSession == boot { return record }
             // 重启后注册表 ID 可能被复用。
             try FileManager.default.removeItem(at: url)
@@ -223,10 +238,16 @@ final class XiaomiHIDMappingManager {
         } catch CocoaError.fileReadNoSuchFile {
             // 首次接管。
         } catch {
-            logger("HID mapping: cannot load recovery record: \(error)")
+            logger("HID mapping: cannot load recovery record: \(Self.reason(for: error))")
             return nil
         }
         return record
+    }
+
+    /// 仅保留错误域与错误码，避免把文件路径等敏感信息写进日志。
+    private static func reason(for error: Error) -> String {
+        let nsError = error as NSError
+        return "\(nsError.domain) \(nsError.code)"
     }
 
     @discardableResult
@@ -236,7 +257,7 @@ final class XiaomiHIDMappingManager {
                 try FileManager.default.removeItem(at: url)
                 return true
             } catch {
-                logger("HID mapping: cannot clear recovery record: \(error)")
+                logger("HID mapping: cannot clear recovery record: \(Self.reason(for: error))")
                 return false
             }
         }
@@ -245,7 +266,10 @@ final class XiaomiHIDMappingManager {
 
     @discardableResult
     private func persist(_ record: XiaomiHIDRecoveryRecord) -> Bool {
-        guard let url = recoveryURL else { return false }
+        guard let url = recoveryURL else {
+            logger("HID mapping: cannot persist recovery record: no storage location")
+            return false
+        }
         do {
             let directory = url.deletingLastPathComponent()
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -253,7 +277,7 @@ final class XiaomiHIDMappingManager {
             try data.write(to: url, options: .atomic)
             return true
         } catch {
-            logger("HID mapping: cannot persist recovery record: \(error)")
+            logger("HID mapping: cannot persist recovery record: \(Self.reason(for: error))")
             return false
         }
     }

@@ -52,7 +52,15 @@ private final class EnginePlayback: VirtualAudioPlayback {
             VirtualAudioOutput.stringProperty(device.id, selector: kAudioDevicePropertyDeviceUID) == device.uid
     }
 
-    func play() { player.play() }
+    func play() {
+        // A device switch can stop the engine asynchronously; restart it on the same route.
+        if !engine.isRunning {
+            engine.prepare()
+            try? engine.start()
+        }
+        player.play()
+        if !player.isPlaying && engine.isRunning { player.play() }
+    }
     func flush() { player.stop() }
     func stop() { flush(); engine.stop() }
 
@@ -80,12 +88,49 @@ private final class EnginePlayback: VirtualAudioPlayback {
             throw VirtualAudioOutputError.configureFailed("设置输出设备失败（OSStatus \(status)）")
         }
 
-        engine.prepare()
-        do {
-            try engine.start()
-        } catch {
+        try startBound(to: device)
+    }
+
+    private func startBound(to device: AudioOutputDevice) throws {
+        var lastError: Error = VirtualAudioOutputError.noDevice
+        for _ in 0..<8 {
+            guard let audioUnit = engine.outputNode.audioUnit else {
+                throw VirtualAudioOutputError.configureFailed("无法获取输出节点 AudioUnit")
+            }
+            var mutableDeviceID = device.id
+            let status = AudioUnitSetProperty(
+                audioUnit,
+                kAudioOutputUnitProperty_CurrentDevice,
+                kAudioUnitScope_Global,
+                0,
+                &mutableDeviceID,
+                UInt32(MemoryLayout<AudioDeviceID>.size)
+            )
+            guard status == noErr else {
+                throw VirtualAudioOutputError.configureFailed("设置输出设备失败（OSStatus \(status)）")
+            }
+            engine.prepare()
+            do {
+                try engine.start()
+            } catch {
+                engine.stop()
+                lastError = VirtualAudioOutputError.engineStartFailed(error.localizedDescription)
+                settleAfterStart()
+                continue
+            }
+            // Binding a non-default device can stop/reconfigure the engine asynchronously.
+            settleAfterStart()
+            if matches(device) { return }
             engine.stop()
-            throw VirtualAudioOutputError.engineStartFailed(error.localizedDescription)
+            lastError = VirtualAudioOutputError.noDevice
+        }
+        throw lastError
+    }
+
+    private func settleAfterStart() {
+        let deadline = Date().addingTimeInterval(0.02)
+        while Date() < deadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.005))
         }
     }
 

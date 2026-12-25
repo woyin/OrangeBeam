@@ -125,17 +125,39 @@ func runXiaomiIntegrationTests() {
         defer { try? FileManager.default.removeItem(at: url) }
         let device = MemoryHID([voice])
         let services = { [device.service("a")] }
-        check(!apply(XiaomiHIDMappingManager(recoveryURL: nil, services: services)))
-        let manager = XiaomiHIDMappingManager(recoveryURL: url, services: services)
+        var messages: [String] = []
+        let logger: (String) -> Void = { messages.append($0) }
+        check(!apply(XiaomiHIDMappingManager(recoveryURL: nil, services: services, logger: logger)))
+        check(messages.contains { $0.contains("cannot load recovery record: no storage location") },
+              "missing diagnostics: \(messages)")
+        let manager = XiaomiHIDMappingManager(recoveryURL: url, services: services, logger: logger)
         device.unreadable = true
         check(!apply(manager))
         device.unreadable = false
         let invalid = Data("{".utf8)
         try invalid.write(to: url)
+        messages.removeAll()
         check(!apply(manager))
+        check(messages.contains { $0.contains("cannot load recovery record") }, "missing diagnostics: \(messages)")
+        check(!messages.contains { $0.contains(url.path) }, "log leaks recovery path: \(messages)")
         manager.restore()
         manager.recoverLeftovers()
         checkEqual(try Data(contentsOf: url), invalid)
+        checkEqual(device.writes, 0)
+    }
+
+    runTest("HID recovery diagnostics log validation failures without leaking paths") {
+        let url = recoveryURL()
+        defer { try? FileManager.default.removeItem(at: url) }
+        var messages: [String] = []
+        let device = MemoryHID([voice])
+        let manager = XiaomiHIDMappingManager(
+            recoveryURL: url, services: { [device.service("a")] }, logger: { messages.append($0) }
+        )
+        try JSONEncoder().encode(XiaomiHIDRecoveryRecord(bootSession: "")).write(to: url)
+        check(!apply(manager))
+        check(messages.contains { $0.contains("failed validation") }, "missing diagnostics: \(messages)")
+        check(!messages.contains { $0.contains(url.path) }, "log leaks recovery path: \(messages)")
         checkEqual(device.writes, 0)
     }
     runTest("xiaomi settings persistence roundtrip") {

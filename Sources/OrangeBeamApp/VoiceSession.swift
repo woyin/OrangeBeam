@@ -114,13 +114,15 @@ struct VoiceSession {
 
     // A legacy untagged stop still needs a preceding start. A local HID up
     // can end a press even if the remote never acknowledged microphone open.
+    // Only a tagged stop whose ID differs from the known owner is a stale
+    // session; an ownerless recording still ends on an untagged remote stop.
     mutating func drain(remote: Bool, id: UInt8? = nil) -> Int? {
         if remote, let pending, id == nil || pending.id == id {
             self.pending = nil
             return nil
         }
         guard case let .recording(snapshot, owner, _) = phase else { return nil }
-        if remote && (owner == nil || (id != nil && id != owner)) { return nil }
+        if remote, let id, id != owner { return nil }
         phase = .draining(snapshot)
         return snapshot.id
     }
