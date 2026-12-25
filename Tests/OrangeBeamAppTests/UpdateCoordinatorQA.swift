@@ -119,6 +119,23 @@ func qaUpdateCoordinator() throws {
         return (coordinator, checker, environment)
     }
 
+    let page = UpdateChecker.releasesPage
+    let valid = page + "/tag/v1.2.3-beta.1"
+    for brew in [false, true] {
+        let checker = QAUpdateChecker()
+        let env = QAUpdateEnvironment()
+        let coordinator = UpdateCoordinator(checker: checker, installedWithHomebrew: { brew })
+        coordinator.environment = env
+        env.alertChoice = brew ? 1 : 0
+        for text in [valid, "", "file:///tmp/a", "http://github.com/woyin/OrangeBeam/releases", "https://github.com.evil.test/woyin/OrangeBeam/releases", "https://github.com@evil.test/woyin/OrangeBeam/releases", "https://github.com:444/woyin/OrangeBeam/releases", "https://github.com/other/OrangeBeam/releases", page + "-evil", page + "/tag/%2e%2e", page + "/tag/../other", page + "?next=evil"] {
+            checker.availableUpdate = .init(version: "1.2.3", url: text)
+            coordinator.menuAction()
+            try require(env.opened.last == (text == valid ? valid : page), "unsafe release link: \(text)")
+        }
+    }
+    let unsafe = try UpdateChecker.parseReleases(Data(#"[{"tag_name":"v1.0.0","html_url":"file:///tmp/x"}]"#.utf8))
+    try require(unsafe.first?.url == page, "unsafe API URL retained")
+
     let (scheduled, scheduledChecker, scheduledEnv) = makeCoordinator()
     scheduled.start(now: 50)
     try require(scheduledChecker.deferCalls.last?.now == 50 && scheduledChecker.deferCalls.last?.delay == 30,

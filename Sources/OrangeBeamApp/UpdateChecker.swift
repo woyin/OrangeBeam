@@ -11,7 +11,7 @@ final class UpdateChecker {
 
         var availableUpdate: AvailableUpdate? {
             guard case let .available(version, release) = self else { return nil }
-            return AvailableUpdate(version: version.asString, url: release.url)
+            return AvailableUpdate(version: version.asString, url: UpdateChecker.safeReleaseURL(release.url))
         }
     }
 
@@ -29,6 +29,21 @@ final class UpdateChecker {
         string: "https://api.github.com/repos/woyin/OrangeBeam/releases?per_page=20"
     )!
     static let releasesPage = "https://github.com/woyin/OrangeBeam/releases"
+
+    static func safeReleaseURL(_ value: String) -> String {
+        // Match the canonical origin and path before any URL decoding or normalization.
+        if value == releasesPage || value == releasesPage + "/latest" { return value }
+        let prefix = releasesPage + "/tag/"
+        guard value.hasPrefix(prefix) else { return releasesPage }
+        let tag = value.dropFirst(prefix.count)
+        guard !tag.isEmpty, tag != ".", tag != "..",
+              tag.utf8.allSatisfy({ byte in
+                  (48...57).contains(byte) || (65...90).contains(byte) || (97...122).contains(byte)
+                      || [43, 45, 46, 95].contains(byte)
+              }) else { return releasesPage }
+        return value
+    }
+
     static let brewUpgradeCommand = "brew upgrade --cask orange-beam"
     /// How often a due check is re-evaluated after it ran, failed or did not
     /// start (for example while offline). Short enough that a network that
@@ -85,7 +100,7 @@ final class UpdateChecker {
                 let url = entry["html_url"] as? String
             else { continue }
             releases.append(
-                Release(tag: tag, prerelease: boolValue(entry["prerelease"]), url: url)
+                Release(tag: tag, prerelease: boolValue(entry["prerelease"]), url: safeReleaseURL(url))
             )
         }
         return releases

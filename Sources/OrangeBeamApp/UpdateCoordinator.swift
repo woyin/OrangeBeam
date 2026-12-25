@@ -141,6 +141,7 @@ final class UpdateCoordinator {
     private func offerUpdate(version: String, url: String) {
         guard let environment else { return }
         let current = UpdateChecker.packageVersion.asString
+        let destination = UpdateChecker.safeReleaseURL(url)
         if installedWithHomebrew() {
             let choice = environment.updateAlert(
                 title: "发现新版本 \(version)",
@@ -154,7 +155,7 @@ final class UpdateCoordinator {
                 board.setString(UpdateChecker.brewUpgradeCommand, forType: .string)
                 environment.setUpdateMessage("已复制：\(UpdateChecker.brewUpgradeCommand)")
             case 1:
-                environment.openUpdateURL(url)
+                environment.openUpdateURL(destination)
             default:
                 break
             }
@@ -165,7 +166,7 @@ final class UpdateCoordinator {
                 buttons: ["打开下载页", "稍后"]
             )
             if choice == 0 {
-                environment.openUpdateURL(url.isEmpty ? UpdateChecker.releasesPage : url)
+                environment.openUpdateURL(destination)
             }
         }
     }
