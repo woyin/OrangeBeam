@@ -26,6 +26,7 @@ jobs:
         run: |
           swift run OrangeBeamCoreTests
           swift run OrangeBeamAppTests
+          sh scripts/test-audio-driver.sh
       - name: Offscreen rendering checks
         run: swift run orange-beam render-fixtures "$RUNNER_TEMP/render-qa"
       - name: Bundle (ad-hoc signed, not notarized)
@@ -33,6 +34,8 @@ jobs:
       - name: Verify bundle
         run: |
           codesign --verify --deep --strict "$RUNNER_TEMP/dist/Orange Beam.app"
+          codesign --verify --deep --strict "$RUNNER_TEMP/dist/Orange Beam.app/Contents/Resources/AudioDriver/OrangeBeamAudio.driver"
+          test -x "$RUNNER_TEMP/dist/Orange Beam.app/Contents/Resources/AudioDriver/OrangeBeamAudio.driver/Contents/MacOS/OrangeBeamAudio"
           plutil -lint "$RUNNER_TEMP/dist/Orange Beam.app/Contents/Info.plist"
       - name: CLI argument checks
         run: sh scripts/check-cli.sh "$RUNNER_TEMP/dist/Orange Beam.app/Contents/MacOS/orange-beam"

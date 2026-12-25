@@ -1,4 +1,5 @@
 import Carbon
+import CoreBluetooth
 import Foundation
 import IOKit.hid
 import OrangeBeamCore
@@ -11,6 +12,18 @@ func secureInputEnabled() -> Bool {
     IsSecureEventInputEnabled()
 }
 
+/// macOS 27.3 split the old Accessibility permission: ordinary apps that
+/// control the Mac now need System & App Protection Override, while the
+/// Accessibility pane is reserved for assistive technologies.
+var usesSystemAppProtectionOverride: Bool {
+    let version = ProcessInfo.processInfo.operatingSystemVersion
+    return version.majorVersion > 27 || (version.majorVersion == 27 && version.minorVersion >= 3)
+}
+
+var accessibilityPermissionDisplayName: String {
+    usesSystemAppProtectionOverride ? "系统与 App 保护" : "辅助功能"
+}
+
 /// Input Monitoring, needed to open a Spotlight interface and read its reports.
 func inputMonitoringGranted() -> Bool {
     IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) == kIOHIDAccessTypeGranted
@@ -20,6 +33,16 @@ func inputMonitoringGranted() -> Bool {
 @discardableResult
 func requestInputMonitoring() -> Bool {
     IOHIDRequestAccess(kIOHIDRequestTypeListenEvent)
+}
+
+/// Bluetooth permission, needed to connect to the Xiaomi remote and receive voice.
+func bluetoothGranted() -> Bool {
+    CBManager.authorization == .allowedAlways
+}
+
+/// Shows the system Bluetooth prompt the first time.
+func requestBluetoothPermission() {
+    _ = CBCentralManager(delegate: nil, queue: nil)
 }
 
 /// Refuses to continue while Secure Input would silently swallow reports.

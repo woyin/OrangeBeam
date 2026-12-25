@@ -43,11 +43,35 @@ public let MAX_TIMERS: Int = 3
 public let MAX_TIMER_MINUTES: UInt32 = 600
 public let ZOOM_LEVELS: [Double] = [1.5, 2.0, 3.0, 4.0]
 public let DEFAULT_SHADE: Double = 0.6
+public let DEFAULT_LASER_SIZE: Double = 17.0
+public let MIN_LASER_SIZE: Double = 8.0
+public let MAX_LASER_SIZE: Double = 40.0
+public let DEFAULT_BOX_BORDER: Double = 2.0
+public let MIN_BOX_BORDER: Double = 1.0
+public let MAX_BOX_BORDER: Double = 6.0
+
+private func parseSettingBool(_ value: String) -> Bool? {
+    switch value.lowercased() {
+    case "true", "1", "on", "yes": return true
+    case "false", "0", "off", "no": return false
+    default: return nil
+    }
+}
 
 /// Dimming outside the spotlight or box; kept visible but never fully black.
 public func clampShade(_ shade: Double) -> Double {
     guard shade.isFinite else { return DEFAULT_SHADE }
     return min(max(shade, 0.2), 0.9)
+}
+
+public func clampLaserSize(_ size: Double) -> Double {
+    guard size.isFinite else { return DEFAULT_LASER_SIZE }
+    return min(max(size, MIN_LASER_SIZE), MAX_LASER_SIZE)
+}
+
+public func clampBoxBorder(_ width: Double) -> Double {
+    guard width.isFinite else { return DEFAULT_BOX_BORDER }
+    return min(max(width, MIN_BOX_BORDER), MAX_BOX_BORDER)
 }
 
 /// Nearest supported magnifier level.
@@ -104,12 +128,20 @@ public struct Settings: Equatable {
     public var cycle: [Bool]
     public var nextHold: HoldAction
     public var backHold: HoldAction
+    /// Master switches in the System page. Off stops the device services so
+    /// no HID/Bluetooth work or device state remains active.
+    public var spotlightEnabled: Bool
+    public var xiaomiEnabled: Bool
     /// Minutes after the timer starts; each set timer vibrates once.
     public var timers: [UInt32?]
     /// Spotlight/magnifier radius in points.
     public var radius: Double
     public var shade: Double
     public var zoom: Double
+    /// Outer glow radius of the laser dot.
+    public var laserSize: Double
+    /// Stroke width of the box highlight.
+    public var boxBorder: Double
     public var screenReminder: ScreenReminder
     /// Minutes offered next time the countdown is set up.
     public var countdownMinutes: UInt32
@@ -127,10 +159,14 @@ public struct Settings: Equatable {
         cycle: [Bool] = [true, true, false, false],
         nextHold: HoldAction = .playFromCurrent,
         backHold: HoldAction = .blackScreen,
+        spotlightEnabled: Bool = true,
+        xiaomiEnabled: Bool = true,
         timers: [UInt32?] = [nil, nil, nil],
         radius: Double = DEFAULT_RADIUS,
         shade: Double = DEFAULT_SHADE,
         zoom: Double = 2.0,
+        laserSize: Double = DEFAULT_LASER_SIZE,
+        boxBorder: Double = DEFAULT_BOX_BORDER,
         screenReminder: ScreenReminder = .onVibrationFailure,
         countdownMinutes: UInt32 = DEFAULT_MINUTES,
         updateCheck: UpdateCheck = .weekly,
@@ -141,10 +177,14 @@ public struct Settings: Equatable {
         self.cycle = cycle
         self.nextHold = nextHold
         self.backHold = backHold
+        self.spotlightEnabled = spotlightEnabled
+        self.xiaomiEnabled = xiaomiEnabled
         self.timers = timers
         self.radius = radius
         self.shade = shade
         self.zoom = zoom
+        self.laserSize = clampLaserSize(laserSize)
+        self.boxBorder = clampBoxBorder(boxBorder)
         self.screenReminder = screenReminder
         self.countdownMinutes = countdownMinutes
         self.updateCheck = updateCheck
@@ -184,6 +224,10 @@ public struct Settings: Equatable {
                 if let action = HoldAction.fromKey(value) { settings.nextHold = action }
             case "back-hold":
                 if let action = HoldAction.fromKey(value) { settings.backHold = action }
+            case "spotlight_enabled":
+                if let enabled = parseSettingBool(value) { settings.spotlightEnabled = enabled }
+            case "xiaomi_enabled":
+                if let enabled = parseSettingBool(value) { settings.xiaomiEnabled = enabled }
             case "timers":
                 var timers: [UInt32?] = [nil, nil, nil]
                 let items = value.split(separator: ",", omittingEmptySubsequences: false)
@@ -210,6 +254,14 @@ public struct Settings: Equatable {
             case "zoom":
                 if let zoom = Double(value), zoom.isFinite {
                     settings.zoom = nearestZoom(zoom)
+                }
+            case "laser_size":
+                if let size = Double(value) {
+                    settings.laserSize = clampLaserSize(size)
+                }
+            case "box_border":
+                if let width = Double(value) {
+                    settings.boxBorder = clampBoxBorder(width)
                 }
             case "update-check":
                 if let mode = UpdateCheck.fromKey(value) { settings.updateCheck = mode }
@@ -243,12 +295,16 @@ public struct Settings: Equatable {
         lines.append("cycle=" + cycleNames.joined(separator: ","))
         lines.append("next-hold=" + nextHold.key)
         lines.append("back-hold=" + backHold.key)
+        lines.append("spotlight_enabled=" + (spotlightEnabled ? "true" : "false"))
+        lines.append("xiaomi_enabled=" + (xiaomiEnabled ? "true" : "false"))
         lines.append("timers=" + timerText.joined(separator: ","))
         lines.append("countdown_minutes=" + String(countdownMinutes))
         if let countdownSeconds { lines.append("countdown_seconds=" + String(countdownSeconds)) }
         lines.append("radius=" + formatRustDouble(radius.rounded()))
         lines.append("shade=" + String(format: "%.2f", shade))
         lines.append("zoom=" + formatRustDouble(zoom))
+        lines.append("laser_size=" + formatRustDouble(laserSize.rounded()))
+        lines.append("box_border=" + formatRustDouble(boxBorder.rounded()))
         lines.append("screen-reminder=" + screenReminder.key)
         lines.append("update-check=" + updateCheck.key)
         lines.append("last-update-check=" + (lastUpdateCheck.map { String($0) } ?? ""))

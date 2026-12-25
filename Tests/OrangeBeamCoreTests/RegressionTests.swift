@@ -483,10 +483,16 @@ private func settingsRegressions() {
         checkEqual(defaults.lastUpdateCheck, nil)
         checkEqual(defaults.nextHold, .playFromCurrent)
         checkEqual(defaults.backHold, .blackScreen)
+        checkEqual(defaults.spotlightEnabled, true)
+        checkEqual(defaults.xiaomiEnabled, true)
         checkEqual(defaults.timers, [nil, nil, nil])
         checkEqual(defaults.countdownMinutes, 5)
+        checkEqual(defaults.laserSize, DEFAULT_LASER_SIZE)
+        checkEqual(defaults.boxBorder, DEFAULT_BOX_BORDER)
         let settings = Settings(cycle: [false, true, true, true], nextHold: .endShow, backHold: .none,
-                                timers: [15, nil, 30], radius: 220, shade: 0.45, zoom: 3, screenReminder: .always,
+                                spotlightEnabled: false, xiaomiEnabled: false,
+                                timers: [15, nil, 30], radius: 220, shade: 0.45, zoom: 3,
+                                laserSize: 26, boxBorder: 4, screenReminder: .always,
                                 countdownMinutes: 12, updateCheck: .monthly, lastUpdateCheck: 1_790_000_000)
         checkEqual(Settings.parse(settings.serialize()), settings)
         let damaged = Settings.parse("junk\nnext-hold=explode\ntimers=0,abc,601\ncycle=\n")
@@ -499,6 +505,16 @@ private func settingsRegressions() {
         checkEqual(Settings.parse("shade=inf\n").shade, DEFAULT_SHADE)
         checkEqual(Settings.parse("zoom=2.4\n").zoom, 2)
         checkEqual(Settings.parse("zoom=99\n").zoom, 4)
+        checkEqual(Settings.parse("spotlight_enabled=false\nxiaomi_enabled=0\n").spotlightEnabled, false)
+        checkEqual(Settings.parse("spotlight_enabled=false\nxiaomi_enabled=0\n").xiaomiEnabled, false)
+        checkEqual(Settings.parse("spotlight_enabled=maybe\nxiaomi_enabled=yes\n").spotlightEnabled, true)
+        checkEqual(Settings.parse("spotlight_enabled=maybe\nxiaomi_enabled=yes\n").xiaomiEnabled, true)
+        checkEqual(Settings.parse("laser_size=2\n").laserSize, MIN_LASER_SIZE)
+        checkEqual(Settings.parse("laser_size=99\n").laserSize, MAX_LASER_SIZE)
+        checkEqual(Settings.parse("laser_size=NaN\n").laserSize, DEFAULT_LASER_SIZE)
+        checkEqual(Settings.parse("box_border=0\n").boxBorder, MIN_BOX_BORDER)
+        checkEqual(Settings.parse("box_border=99\n").boxBorder, MAX_BOX_BORDER)
+        checkEqual(Settings.parse("box_border=inf\n").boxBorder, DEFAULT_BOX_BORDER)
         let countdown = Settings(nextHold: .countdown, countdownMinutes: 25)
         checkEqual(Settings.parse(countdown.serialize()), countdown)
         check(countdown.serialize().contains("next-hold=countdown"))

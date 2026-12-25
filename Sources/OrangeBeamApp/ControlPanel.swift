@@ -6,26 +6,28 @@ import OrangeBeamCore
 /// One row width keeps every section aligned inside the native tab bezel.
 private let PANEL_CONTENT_WIDTH: CGFloat = 440.0
 private let PANEL_WINDOW_WIDTH: CGFloat = 528.0
-private let PANEL_TAB_HEIGHT: CGFloat = 390.0
+private let PANEL_TAB_HEIGHT: CGFloat = 520.0
 private let CAPTION_WIDTH: CGFloat = 76.0
 private let SPEED_STEP: Int = 5
 private let SPEED_DEBOUNCE_SECONDS: TimeInterval = 0.12
 
 /// (name, why it is needed, System Settings anchor)
 let panelPermissions: [(name: String, purpose: String, anchor: String)] = [
-    ("输入监控", "读取遥控器按键", "Privacy_ListenEvent"),
-    ("辅助功能", "长按翻页发送播放快捷键", "Privacy_Accessibility"),
+    ("输入监控", "读取 Spotlight 与小米遥控器按键", "Privacy_ListenEvent"),
+    (accessibilityPermissionDisplayName, "发送快捷键与语音按键", usesSystemAppProtectionOverride ? "" : "Privacy_Accessibility"),
     ("屏幕录制", "实时放大", "Privacy_ScreenCapture"),
+    ("蓝牙", "连接小米遥控器并接收语音", "Privacy_Bluetooth"),
 ]
 
 /// Everything the panel can ask the controller to do. The panel owns no app
 /// state, so every control reads and writes through this.
 protocol ControlPanelDelegate: AnyObject {
-    func panelConnectToggled()
     func panelCycleChanged(slot: Int, enabled: Bool)
     func panelRadiusChanged(_ radius: Double)
     func panelShadeChanged(_ shade: Double)
     func panelZoomChanged(_ zoom: Double)
+    func panelLaserSizeChanged(_ size: Double)
+    func panelBoxBorderChanged(_ width: Double)
     func panelPreviewRequested()
     func panelEffectSelected(_ effect: Effect)
     func panelHideRequested()
@@ -37,6 +39,8 @@ protocol ControlPanelDelegate: AnyObject {
     func panelOpenPrivacy(slot: Int)
     func panelCheckUpdates()
     func panelUpdateFrequencyChanged(_ mode: UpdateCheck)
+    func panelSpotlightEnabledChanged(_ enabled: Bool)
+    func panelXiaomiEnabledChanged(_ enabled: Bool)
 }
 
 /// Flipped container keeps each tab page anchored cleanly to the top.
@@ -61,21 +65,196 @@ private func panelHeading(_ text: String) -> NSTextField {
     return field
 }
 
-/// Native AppKit control panel with persistent connection status and four settings pages.
+private func spotlightDeviceIcon() -> NSImage? {
+    if let url = Bundle.module.url(forResource: "Spotlight-remote-photo", withExtension: "png"),
+       let image = NSImage(contentsOf: url) {
+        return image
+    }
+    if let icon = NSImage(named: NSImage.applicationIconName), icon.isValid {
+        return icon
+    }
+    return NSImage(systemSymbolName: "light.max", accessibilityDescription: "Spotlight")
+}
+
+private func xiaomiDeviceIcon() -> NSImage? {
+    if let url = Bundle.module.url(forResource: "RC001-remote-photo", withExtension: "png"),
+       let image = NSImage(contentsOf: url) {
+        return image
+    }
+    return NSImage(systemSymbolName: "av.remote", accessibilityDescription: "小米遥控器")
+        ?? NSImage(systemSymbolName: "light.max", accessibilityDescription: "小米遥控器")
+}
+
+private final class DeviceIconView: NSImageView {
+    override var intrinsicContentSize: NSSize { NSSize(width: 28.0, height: 28.0) }
+}
+
+/// Compact header card with a device picture, short state and a tooltip that
+/// carries the full diagnostics.
+private final class DeviceStatusCard: NSView {
+    private let iconView = DeviceIconView()
+    private let nameLabel: NSTextField
+    private let dot = panelLabel("●")
+    private let statusLabel = panelLabel("")
+    private var statusColor: NSColor = .secondaryLabelColor
+    private var baseTooltip = ""
+    var onClick: (() -> Void)? {
+        didSet { refreshTooltip() }
+    }
+
+    init(name: String, image: NSImage?, iconBackground: NSColor) {
+        nameLabel = panelLabel(name)
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        widthAnchor.constraint(equalToConstant: 216.0).isActive = true
+        wantsLayer = true
+        layer?.cornerRadius = 8.0
+        layer?.borderWidth = 1.0
+        layer?.masksToBounds = true
+        setAccessibilityElement(true)
+        setAccessibilityRole(.button)
+        setAccessibilityHelp("点击切换开启或关闭")
+
+        iconView.image = image
+        iconView.imageScaling = .scaleProportionallyUpOrDown
+        iconView.imageAlignment = .alignCenter
+        iconView.wantsLayer = true
+        iconView.layer?.cornerRadius = 6.0
+        iconView.layer?.masksToBounds = true
+        iconView.layer?.backgroundColor = iconBackground.cgColor
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+        iconView.widthAnchor.constraint(equalToConstant: 28.0).isActive = true
+        iconView.heightAnchor.constraint(equalToConstant: 28.0).isActive = true
+
+        nameLabel.font = NSFont.boldSystemFont(ofSize: 12.0)
+        nameLabel.lineBreakMode = .byTruncatingTail
+        statusLabel.font = NSFont.systemFont(ofSize: 11.0)
+        statusLabel.textColor = .secondaryLabelColor
+        statusLabel.lineBreakMode = .byTruncatingTail
+        statusLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        statusLabel.widthAnchor.constraint(lessThanOrEqualToConstant: 156.0).isActive = true
+
+        let statusRow = NSStackView(views: [dot, statusLabel])
+        statusRow.orientation = .horizontal
+        statusRow.alignment = .centerY
+        statusRow.spacing = 4.0
+        statusRow.translatesAutoresizingMaskIntoConstraints = false
+        let textStack = NSStackView(views: [nameLabel, statusRow])
+        textStack.orientation = .vertical
+        textStack.alignment = .leading
+        textStack.spacing = 2.0
+        textStack.translatesAutoresizingMaskIntoConstraints = false
+        textStack.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        let row = NSStackView(views: [iconView, textStack])
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 8.0
+        row.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(row)
+        NSLayoutConstraint.activate([
+            row.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8.0),
+            row.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -8.0),
+            row.topAnchor.constraint(equalTo: topAnchor, constant: 6.0),
+            row.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -6.0),
+        ])
+        addGestureRecognizer(NSClickGestureRecognizer(target: self, action: #selector(handleClick)))
+        applyCardStyle()
+    }
+
+    @objc private func handleClick() {
+        onClick?()
+    }
+
+    override func accessibilityPerformPress() -> Bool {
+        guard let onClick else { return false }
+        onClick()
+        return true
+    }
+
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        if onClick != nil {
+            addCursorRect(bounds, cursor: .pointingHand)
+        }
+    }
+
+    private func refreshTooltip() {
+        let text = onClick == nil ? baseTooltip : baseTooltip + "\n点击切换开启/关闭"
+        toolTip = text
+        iconView.toolTip = text
+        nameLabel.toolTip = text
+        statusLabel.toolTip = text
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyCardStyle()
+    }
+
+    private func applyCardStyle() {
+        let color = statusColor
+        let highlighted = color != .secondaryLabelColor && color != .labelColor
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            if highlighted {
+                layer?.backgroundColor = color.withAlphaComponent(0.14).cgColor
+                layer?.borderColor = color.withAlphaComponent(0.45).cgColor
+            } else {
+                layer?.backgroundColor = NSColor.controlBackgroundColor.withAlphaComponent(0.55).cgColor
+                layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.45).cgColor
+            }
+        }
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func set(color: NSColor, shortText: String, tooltip: String) {
+        statusColor = color
+        dot.textColor = color
+        statusLabel.textColor = (color == .secondaryLabelColor || color == .labelColor) ? .secondaryLabelColor : color
+        applyCardStyle()
+        statusLabel.stringValue = shortText
+        baseTooltip = tooltip
+        refreshTooltip()
+        setAccessibilityLabel("\(nameLabel.stringValue)：\(shortText)")
+    }
+}
+
+/// Native AppKit control panel with persistent device status and three settings pages.
 final class ControlPanel: NSObject {
     weak var delegate: ControlPanelDelegate?
     let window: NSWindow
 
-    private let statusDot = panelLabel("●")
-    private let statusText = panelLabel("")
-    private let effectLabel = panelSecondary("")
+    private let spotlightCard = DeviceStatusCard(
+        name: "Spotlight",
+        image: spotlightDeviceIcon(),
+        iconBackground: .clear
+    )
+    private let xiaomiCard = DeviceStatusCard(
+        name: "小米遥控器",
+        image: xiaomiDeviceIcon(),
+        iconBackground: .white
+    )
     private let effectSegment: NSSegmentedControl
     private let messageLabel: NSTextField
-    private let connectButton: NSButton
     private var cycleButtons: [NSButton] = []
+    private let radiusCaption = panelLabel("光圈半径")
     private let radiusSlider: NSSlider
     private let shadeSlider: NSSlider
     private let zoomPopup: NSPopUpButton
+    private let laserSizeSlider: NSSlider
+    private let laserSizeValueLabel = panelLabel("")
+    private let boxBorderSlider: NSSlider
+    private let boxBorderValueLabel = panelLabel("")
+    private let effectHintLabel = panelSecondary("")
+    private var radiusRow: NSStackView!
+    private var shadeRow: NSStackView!
+    private var zoomRow: NSStackView!
+    private var laserSizeRow: NSStackView!
+    private var boxBorderRow: NSStackView!
     private let speedSegment: NSSegmentedControl
     private let speedSlider: NSSlider
     private let speedValueLabel: NSTextField
@@ -92,12 +271,24 @@ final class ControlPanel: NSObject {
     private let updatePopup: NSPopUpButton
     private let updateButton: NSButton
     private let updateStatusLabel: NSTextField
+    private let spotlightEnabledCheckbox = NSButton(checkboxWithTitle: "启用 Spotlight", target: nil, action: nil)
+    private let xiaomiEnabledCheckbox = NSButton(checkboxWithTitle: "启用小米遥控器", target: nil, action: nil)
+    private let xiaomiPanel: XiaomiPanelView
+    private let voicePanel: VoicePanelView
+    private let tabView = NSTabView()
+    private var spotlightTabItem: NSTabViewItem?
+    private var xiaomiTabItem: NSTabViewItem?
+    private var systemTabItem: NSTabViewItem?
 
     /// Custom percentage shown by the slider, kept while switching presets.
     private var customPercent: Int
     private var speedWork: DispatchWorkItem?
 
-    init(settings: Settings) {
+    init(settings: Settings,
+         xiaomi: XiaomiRemoteSettings = .defaultSettings,
+         voice: VoiceInputSettings = .defaultSettings,
+         xiaomiDelegate: XiaomiPanelDelegate? = nil,
+         voiceDelegate: VoicePanelDelegate? = nil) {
         let custom = clampSpeedPercent(settings.pointerSpeedCustom)
         self.customPercent = custom
 
@@ -119,7 +310,6 @@ final class ControlPanel: NSObject {
         )
         effectSegment.translatesAutoresizingMaskIntoConstraints = false
 
-        connectButton = NSButton(title: "连接遥控器", target: nil, action: nil)
         radiusSlider = NSSlider(
             value: settings.radius,
             minValue: MIN_RADIUS,
@@ -146,6 +336,34 @@ final class ControlPanel: NSObject {
         for level in ZOOM_LEVELS {
             zoomPopup.addItem(withTitle: String(format: "%g×", level))
         }
+        laserSizeSlider = NSSlider(
+            value: clampLaserSize(settings.laserSize),
+            minValue: MIN_LASER_SIZE,
+            maxValue: MAX_LASER_SIZE,
+            target: nil,
+            action: nil
+        )
+        laserSizeSlider.isContinuous = true
+        laserSizeSlider.translatesAutoresizingMaskIntoConstraints = false
+        laserSizeSlider.widthAnchor.constraint(equalToConstant: 140.0).isActive = true
+        boxBorderSlider = NSSlider(
+            value: clampBoxBorder(settings.boxBorder),
+            minValue: MIN_BOX_BORDER,
+            maxValue: MAX_BOX_BORDER,
+            target: nil,
+            action: nil
+        )
+        boxBorderSlider.isContinuous = true
+        boxBorderSlider.translatesAutoresizingMaskIntoConstraints = false
+        boxBorderSlider.widthAnchor.constraint(equalToConstant: 140.0).isActive = true
+        for label in [laserSizeValueLabel, boxBorderValueLabel] {
+            label.font = NSFont.monospacedDigitSystemFont(ofSize: 12.0, weight: .regular)
+            label.alignment = .right
+            label.translatesAutoresizingMaskIntoConstraints = false
+            label.widthAnchor.constraint(equalToConstant: 44.0).isActive = true
+        }
+        effectHintLabel.lineBreakMode = .byTruncatingTail
+        effectHintLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         speedSegment = NSSegmentedControl(
             labels: ["25%", "50%", "75%", "原速 100%", "自定义"],
@@ -174,7 +392,7 @@ final class ControlPanel: NSObject {
         speedValueLabel.translatesAutoresizingMaskIntoConstraints = false
         speedValueLabel.widthAnchor.constraint(equalToConstant: 60.0).isActive = true
 
-        speedReadbackLabel = panelSecondary("连接遥控器后生效")
+        speedReadbackLabel = panelSecondary("连接 Spotlight 后生效")
         speedReadbackLabel.lineBreakMode = .byTruncatingTail
         speedReadbackLabel.translatesAutoresizingMaskIntoConstraints = false
         speedReadbackLabel.widthAnchor.constraint(equalToConstant: PANEL_CONTENT_WIDTH).isActive = true
@@ -211,9 +429,18 @@ final class ControlPanel: NSObject {
         window.isReleasedWhenClosed = false
         window.title = orangeBeamAppName()
         self.window = window
+        self.xiaomiPanel = XiaomiPanelView(settings: xiaomi, delegate: xiaomiDelegate)
+        self.voicePanel = VoicePanelView(settings: voice, delegate: voiceDelegate)
 
         super.init()
 
+        spotlightCard.onClick = { [weak self] in
+            self?.toggleSpotlightFromCard()
+        }
+        xiaomiCard.onClick = { [weak self] in
+            self?.toggleXiaomiFromCard()
+        }
+        xiaomiPanel.setVoiceKeyDisplayName(voice.voiceKeyDisplayName)
         build(settings: settings)
         apply(settings: settings)
     }
@@ -284,36 +511,44 @@ final class ControlPanel: NSObject {
         stack.translatesAutoresizingMaskIntoConstraints = false
 
         let container = FlippedView()
-        container.autoresizingMask = [.width, .height]
+        container.translatesAutoresizingMaskIntoConstraints = false
         container.addSubview(stack)
         NSLayoutConstraint.activate([
             stack.centerXAnchor.constraint(equalTo: container.centerXAnchor),
             stack.topAnchor.constraint(equalTo: container.topAnchor),
+            stack.bottomAnchor.constraint(equalTo: container.bottomAnchor),
         ])
-        return container
+
+        let scroll = NSScrollView()
+        scroll.drawsBackground = false
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.borderType = .noBorder
+        scroll.autoresizingMask = [.width, .height]
+        scroll.documentView = container
+        container.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            container.leadingAnchor.constraint(equalTo: scroll.contentView.leadingAnchor),
+            container.trailingAnchor.constraint(equalTo: scroll.contentView.trailingAnchor),
+            container.topAnchor.constraint(equalTo: scroll.contentView.topAnchor),
+        ])
+        return scroll
     }
 
     private func build(settings: Settings) {
-        // Persistent header: status, active effect, connect toggle and message.
-        statusText.lineBreakMode = .byTruncatingTail
-        statusText.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        statusText.translatesAutoresizingMaskIntoConstraints = false
-        statusText.widthAnchor.constraint(equalToConstant: 240.0).isActive = true
-        effectLabel.lineBreakMode = .byTruncatingTail
-        connectButton.target = self
-        connectButton.action = #selector(connectToggled(_:))
-        connectButton.bezelStyle = .rounded
-        connectButton.translatesAutoresizingMaskIntoConstraints = false
+        // Compact device header with pictures and short states; full
+        // diagnostics stay in the tooltip and message line.
+        let headerRow = NSStackView(views: [spotlightCard, xiaomiCard])
+        headerRow.orientation = .horizontal
+        headerRow.alignment = .centerY
+        headerRow.spacing = 8.0
+        headerRow.translatesAutoresizingMaskIntoConstraints = false
+        headerRow.widthAnchor.constraint(equalToConstant: PANEL_CONTENT_WIDTH).isActive = true
+        let headerViews: [NSView] = [headerRow, messageLabel]
 
-        let headerViews: [NSView] = [
-            row(leading: [statusDot, statusText], trailing: [connectButton]),
-            row(leading: [effectLabel]),
-            messageLabel,
-        ]
-
-        // Tab 1: Presentation effects.
+        // In Spotlight: presentation effects, pointer settings and timers.
         var effectsViews: [NSView] = []
-        effectsViews.append(panelHeading("特效"))
+        effectsViews.append(panelHeading("演示效果"))
         effectSegment.target = self
         effectSegment.action = #selector(effectSelected(_:))
         effectsViews.append(
@@ -322,41 +557,47 @@ final class ControlPanel: NSObject {
                 trailing: [button("立即隐藏", action: #selector(hideRequested(_:)))]
             )
         )
-        var cycleRow: [NSView] = [caption("双击切换")]
-        for (slot, effect) in EFFECTS.enumerated() {
-            let control = checkbox(effectName(effect), action: #selector(cycleChanged(_:)), tag: slot)
-            cycleButtons.append(control)
-            cycleRow.append(control)
-        }
-        effectsViews.append(row(leading: cycleRow))
-
         radiusSlider.target = self
         radiusSlider.action = #selector(radiusChanged(_:))
+        radiusRow = row(leading: [radiusCaption, radiusSlider])
+        effectsViews.append(radiusRow)
+
         shadeSlider.target = self
         shadeSlider.action = #selector(shadeChanged(_:))
-        effectsViews.append(
-            row(
-                leading: [caption("光圈半径"), radiusSlider]
-            )
-        )
-
-        effectsViews.append(row(leading: [caption("背景遮罩"), shadeSlider]))
+        shadeRow = row(leading: [caption("背景遮罩"), shadeSlider])
+        effectsViews.append(shadeRow)
 
         let zoomIndex = ZOOM_LEVELS.firstIndex(of: settings.zoom) ?? 1
         zoomPopup.selectItem(at: zoomIndex)
         zoomPopup.target = self
         zoomPopup.action = #selector(zoomChanged(_:))
+        zoomRow = row(leading: [caption("放大倍数"), zoomPopup])
+        effectsViews.append(zoomRow)
+
+        laserSizeSlider.target = self
+        laserSizeSlider.action = #selector(laserSizeChanged(_:))
+        laserSizeRow = row(leading: [caption("光点大小"), laserSizeSlider, laserSizeValueLabel])
+        effectsViews.append(laserSizeRow)
+
+        boxBorderSlider.target = self
+        boxBorderSlider.action = #selector(boxBorderChanged(_:))
+        boxBorderRow = row(leading: [caption("边框粗细"), boxBorderSlider, boxBorderValueLabel])
+        effectsViews.append(boxBorderRow)
+
         effectsViews.append(
             row(
-                leading: [caption("放大倍数"), zoomPopup],
+                leading: [effectHintLabel],
                 trailing: [button("预览当前特效", action: #selector(previewRequested(_:)))]
             )
         )
-        effectsViews.append(separator())
         effectsViews.append(panelSecondary("⌃⌥⌘H 随时立即隐藏，停留特效也可按 Esc 取消。"))
 
-        // Tab 2: Remote controls and pointer speed.
-        var remoteViews: [NSView] = [panelHeading("指针速度")]
+        // Spotlight: presenter and pointer speed.
+        var remoteViews: [NSView] = [
+            panelHeading("Spotlight 翻页器"),
+            panelSecondary("Logitech Spotlight · 指针速度与长按翻页行为"),
+            panelHeading("指针速度"),
+        ]
         speedSegment.target = self
         speedSegment.action = #selector(speedSegmentChanged(_:))
         remoteViews.append(row(leading: [caption("速度挡位")]))
@@ -374,7 +615,14 @@ final class ControlPanel: NSObject {
         )
 
         remoteViews.append(separator())
-        remoteViews.append(panelHeading("遥控器按键"))
+        remoteViews.append(panelHeading("Spotlight 按键"))
+        var cycleRow: [NSView] = [caption("双击顶键切换")]
+        for (slot, effect) in EFFECTS.enumerated() {
+            let control = checkbox(effectName(effect), action: #selector(cycleChanged(_:)), tag: slot)
+            cycleButtons.append(control)
+            cycleRow.append(control)
+        }
+        remoteViews.append(row(leading: cycleRow))
         let holdTitles = HoldAction.all.map { $0.label }
         let actions: [(String, HoldAction)] = [
             ("长按下一页", settings.nextHold),
@@ -390,7 +638,7 @@ final class ControlPanel: NSObject {
             remoteViews.append(row(leading: [caption(entry.0), control]))
         }
 
-        // Tab 3: Presentation timer and classroom countdown.
+        // Spotlight: presentation timer and classroom countdown.
         var controlsViews: [NSView] = []
         controlsViews.append(row(leading: [panelHeading("演讲计时")], trailing: [elapsedLabel]))
         for slot in 0..<MAX_TIMERS {
@@ -399,7 +647,7 @@ final class ControlPanel: NSObject {
             field.widthAnchor.constraint(equalToConstant: 56.0).isActive = true
             field.alignment = .right
             timerFields.append(field)
-            let hint = panelSecondary(slot == 0 ? "到点遥控器振动；留空表示不用" : "")
+            let hint = panelSecondary(slot == 0 ? "到点 Spotlight 振动；留空表示不用" : "")
             controlsViews.append(
                 row(
                     leading: [caption("定时 \(slot + 1)"), field, panelLabel("分钟")],
@@ -427,8 +675,19 @@ final class ControlPanel: NSObject {
         countdownButton.action = #selector(openCountdown(_:))
         controlsViews.append(panelSecondary("可将窗口拖到投影屏，输入分钟或分:秒后按回车开始。"))
 
-        // Tab 4: Permissions, updates and about.
+        // System: device features, permissions, updates and about.
         var systemViews: [NSView] = []
+        systemViews.append(panelHeading("设备功能"))
+        spotlightEnabledCheckbox.target = self
+        spotlightEnabledCheckbox.action = #selector(spotlightEnabledChanged(_:))
+        xiaomiEnabledCheckbox.target = self
+        xiaomiEnabledCheckbox.action = #selector(xiaomiEnabledChanged(_:))
+        systemViews.append(row(leading: [spotlightEnabledCheckbox]))
+        systemViews.append(row(leading: [panelSecondary("关闭后停止后台连接与重试，并释放 Spotlight 设备控制。")]))
+        systemViews.append(row(leading: [xiaomiEnabledCheckbox]))
+        systemViews.append(row(leading: [panelSecondary("关闭后停止 HID 监听与蓝牙语音连接，并恢复原生按键。")]))
+        systemViews.append(separator())
+
         systemViews.append(panelHeading("权限"))
         for (slot, entry) in panelPermissions.enumerated() {
             let state = panelLabel(entry.name)
@@ -466,26 +725,35 @@ final class ControlPanel: NSObject {
         systemViews.append(panelHeading("关于"))
         systemViews.append(panelLabel("\(orangeBeamAppName()) · \(orangeBeamVersion)"))
 
-        let tabView = NSTabView()
         tabView.tabViewType = .topTabsBezelBorder
         tabView.translatesAutoresizingMaskIntoConstraints = false
 
+        var spotlightViews = remoteViews
+        spotlightViews.append(separator())
+        spotlightViews.append(contentsOf: effectsViews)
+        spotlightViews.append(separator())
+        spotlightViews.append(contentsOf: controlsViews)
+
         let tabSpecs: [(id: String, label: String, views: [NSView])] = [
-            ("effects", "演示特效", effectsViews),
-            ("remote", "遥控器", remoteViews),
-            ("timers", "计时", controlsViews),
-            ("system", "通用", systemViews),
+            ("spotlight", "Spotlight", spotlightViews),
+            ("xiaomi", "小米遥控器", [xiaomiPanel, separator(), voicePanel]),
+            ("system", "系统", systemViews),
         ]
         for spec in tabSpecs {
             let item = NSTabViewItem(identifier: spec.id)
             item.label = spec.label
             item.view = makeTabPage(spec.views)
-            tabView.addTabViewItem(item)
+            switch spec.id {
+            case "spotlight": spotlightTabItem = item
+            case "xiaomi": xiaomiTabItem = item
+            case "system": systemTabItem = item
+            default: break
+            }
         }
 
         let root = NSStackView(views: headerViews + [tabView])
         root.orientation = .vertical
-        root.alignment = .leading
+        root.alignment = .centerX
         root.spacing = 10.0
         root.edgeInsets = NSEdgeInsets(top: 14.0, left: 18.0, bottom: 16.0, right: 18.0)
         root.translatesAutoresizingMaskIntoConstraints = false
@@ -522,6 +790,16 @@ final class ControlPanel: NSObject {
         if let index = ZOOM_LEVELS.firstIndex(of: settings.zoom) {
             zoomPopup.selectItem(at: index)
         }
+        let laser = clampLaserSize(settings.laserSize)
+        laserSizeSlider.doubleValue = laser
+        updateLaserSizeValue(laser)
+        let border = clampBoxBorder(settings.boxBorder)
+        boxBorderSlider.doubleValue = border
+        updateBoxBorderValue(border)
+        let selectedEffect: Effect = EFFECTS.indices.contains(effectSegment.selectedSegment)
+            ? EFFECTS[effectSegment.selectedSegment]
+            : .spotlight
+        updateEffectOptions(for: selectedEffect)
         nextHoldPopup().selectItem(at: HoldAction.all.firstIndex(of: settings.nextHold) ?? 0)
         backHoldPopup().selectItem(at: HoldAction.all.firstIndex(of: settings.backHold) ?? 0)
         reminderPopup.selectItem(at: ScreenReminder.all.firstIndex(of: settings.screenReminder) ?? 1)
@@ -529,6 +807,11 @@ final class ControlPanel: NSObject {
         for (slot, field) in timerFields.enumerated() where slot < settings.timers.count {
             field.stringValue = settings.timers[slot].map { String($0) } ?? ""
         }
+
+        spotlightEnabledCheckbox.state = settings.spotlightEnabled ? .on : .off
+        xiaomiEnabledCheckbox.state = settings.xiaomiEnabled ? .on : .off
+        updateDeviceFeatureAvailability()
+        updateDeviceFeatureTabs()
 
         let preset = settings.effectivePointerSpeedPreset
         let percent = preset.percent
@@ -549,23 +832,66 @@ final class ControlPanel: NSObject {
         NSApplication.shared.activate(ignoringOtherApps: true)
     }
 
-    func setStatus(color: NSColor, text: String) {
-        statusDot.textColor = color
-        setField(statusText, text)
-        statusText.toolTip = text
+    func setXiaomiModel(_ model: String?) {
+        xiaomiPanel.setModel(model)
     }
 
-    func setConnectButton(connected: Bool) {
-        setButtonTitle(connectButton, connected ? "断开遥控器" : "连接遥控器")
+    func selectTab(identifier: String) {
+        let item = tabView.tabViewItems.first(where: { ($0.identifier as? String) == identifier })
+            ?? tabView.tabViewItems.first(where: { ($0.identifier as? String) == "system" })
+        if let item {
+            tabView.selectTabViewItem(item)
+        }
+        show()
+    }
+
+    /// Reveals the voice controls inside the Xiaomi page. Mapping cards use
+    /// this instead of jumping to a separate page.
+    func selectVoiceSettings() {
+        selectTab(identifier: "xiaomi")
+        window.layoutIfNeeded()
+        if tabView.tabViewItems.contains(where: { ($0.identifier as? String) == "xiaomi" }) {
+            voicePanel.scrollToVisible(voicePanel.bounds)
+        }
+    }
+
+    func setStatus(color: NSColor, text: String, shortText: String? = nil) {
+        spotlightCard.set(color: color, shortText: shortText ?? text, tooltip: text)
+    }
+
+    func setXiaomiHeaderStatus(color: NSColor, text: String, shortText: String? = nil) {
+        xiaomiCard.set(color: color, shortText: shortText ?? text, tooltip: text)
     }
 
     func setEffect(_ effect: Effect) {
-        setField(effectLabel, "当前特效：\(effectName(effect))")
         if let index = EFFECTS.firstIndex(of: effect) {
             if effectSegment.selectedSegment != index {
                 effectSegment.selectedSegment = index
             }
+            updateEffectOptions(for: effect)
         }
+    }
+
+    private func updateEffectOptions(for effect: Effect) {
+        radiusCaption.stringValue = effect == .magnify ? "镜头半径" : "光圈半径"
+        radiusRow.isHidden = !(effect == .spotlight || effect == .magnify)
+        shadeRow.isHidden = !(effect == .spotlight || effect == .magnify || effect == .box)
+        zoomRow.isHidden = effect != .magnify
+        laserSizeRow.isHidden = effect != .laser
+        boxBorderRow.isHidden = effect != .box
+        let hint: String
+        switch effect {
+        case .spotlight:
+            hint = "按住顶键移动；松开或切换后隐藏。"
+        case .laser:
+            hint = "按住顶键显示红色激光点。"
+        case .magnify:
+            hint = "按住顶键放大指针附近；需要屏幕录制权限。"
+        case .box:
+            hint = "第一次按住顶键定起点，第二次按住拖动拉出方框。"
+        }
+        effectHintLabel.stringValue = hint
+        effectHintLabel.toolTip = hint
     }
 
     func setMessage(_ text: String) {
@@ -597,6 +923,39 @@ final class ControlPanel: NSObject {
     func setUpdateStatus(_ text: String) {
         setField(updateStatusLabel, text)
         updateStatusLabel.toolTip = text
+    }
+
+    func applyXiaomi(_ settings: XiaomiRemoteSettings) {
+        xiaomiPanel.apply(settings: settings)
+    }
+
+    func applyVoice(_ settings: VoiceInputSettings) {
+        voicePanel.apply(settings: settings)
+        xiaomiPanel.setVoiceKeyDisplayName(settings.voiceKeyDisplayName)
+    }
+
+    func setVoiceKeyDisplayName(_ name: String) {
+        xiaomiPanel.setVoiceKeyDisplayName(name)
+    }
+
+    func setXiaomiStatus(_ text: String) {
+        xiaomiPanel.setStatus(text)
+    }
+
+    func setVoiceStatus(_ text: String) {
+        voicePanel.setStatus(text)
+    }
+
+    func setVoiceDriverStatus(_ text: String, actionTitle: String?, actionEnabled: Bool) {
+        voicePanel.setDriverStatus(text, actionTitle: actionTitle, actionEnabled: actionEnabled)
+    }
+
+    func setVoiceDevices(_ devices: [AudioOutputDevice], selectedUID: String?) {
+        voicePanel.setDevices(devices, selectedUID: selectedUID)
+    }
+
+    func setVoiceInputSources(_ sources: [VoiceInputSource], selectedID: String?) {
+        voicePanel.setInputSources(sources, selectedID: selectedID)
     }
 
     func setPointerReadback(_ detail: String, actual: UInt16? = nil, original: UInt16? = nil) {
@@ -631,10 +990,6 @@ final class ControlPanel: NSObject {
 
     // MARK: Actions
 
-    @objc private func connectToggled(_ sender: Any?) {
-        delegate?.panelConnectToggled()
-    }
-
     @objc private func cycleChanged(_ sender: NSButton) {
         delegate?.panelCycleChanged(slot: sender.tag, enabled: sender.state == .on)
     }
@@ -652,6 +1007,28 @@ final class ControlPanel: NSObject {
         delegate?.panelZoomChanged(ZOOM_LEVELS[index])
     }
 
+    @objc private func laserSizeChanged(_ sender: NSSlider) {
+        let value = clampLaserSize(sender.doubleValue.rounded())
+        sender.doubleValue = value
+        updateLaserSizeValue(value)
+        delegate?.panelLaserSizeChanged(value)
+    }
+
+    @objc private func boxBorderChanged(_ sender: NSSlider) {
+        let value = clampBoxBorder(sender.doubleValue.rounded())
+        sender.doubleValue = value
+        updateBoxBorderValue(value)
+        delegate?.panelBoxBorderChanged(value)
+    }
+
+    private func updateLaserSizeValue(_ value: Double) {
+        setField(laserSizeValueLabel, "\(Int(value.rounded()))")
+    }
+
+    private func updateBoxBorderValue(_ value: Double) {
+        setField(boxBorderValueLabel, "\(Int(value.rounded()))")
+    }
+
     @objc private func previewRequested(_ sender: Any?) {
         delegate?.panelPreviewRequested()
     }
@@ -663,6 +1040,69 @@ final class ControlPanel: NSObject {
 
     @objc private func hideRequested(_ sender: Any?) {
         delegate?.panelHideRequested()
+    }
+
+    @objc private func spotlightEnabledChanged(_ sender: NSButton) {
+        updateDeviceFeatureTabs()
+        delegate?.panelSpotlightEnabledChanged(sender.state == .on)
+    }
+
+    @objc private func xiaomiEnabledChanged(_ sender: NSButton) {
+        updateDeviceFeatureAvailability()
+        updateDeviceFeatureTabs()
+        delegate?.panelXiaomiEnabledChanged(sender.state == .on)
+    }
+
+    private func toggleSpotlightFromCard() {
+        let enabled = spotlightEnabledCheckbox.state != .on
+        spotlightEnabledCheckbox.state = enabled ? .on : .off
+        spotlightEnabledChanged(spotlightEnabledCheckbox)
+    }
+
+    private func toggleXiaomiFromCard() {
+        let enabled = xiaomiEnabledCheckbox.state != .on
+        xiaomiEnabledCheckbox.state = enabled ? .on : .off
+        xiaomiEnabledChanged(xiaomiEnabledCheckbox)
+    }
+
+    private func updateDeviceFeatureAvailability() {
+        let xiaomiOn = xiaomiEnabledCheckbox.state == .on
+        xiaomiPanel.setMasterEnabled(xiaomiOn)
+        voicePanel.setMasterEnabled(xiaomiOn)
+    }
+
+    /// Only enabled devices get a tab; 系统 is always present. Preserve the
+    /// current selection when possible, otherwise fall back to 系统.
+    private func updateDeviceFeatureTabs() {
+        guard let systemTab = systemTabItem else { return }
+        let selectedID = tabView.selectedTabViewItem?.identifier as? String
+        let hadSelection = tabView.selectedTabViewItem != nil
+        var visible: [NSTabViewItem] = []
+        if spotlightEnabledCheckbox.state == .on, let spotlightTabItem { visible.append(spotlightTabItem) }
+        if xiaomiEnabledCheckbox.state == .on, let xiaomiTabItem { visible.append(xiaomiTabItem) }
+        visible.append(systemTab)
+        let currentIDs = tabView.tabViewItems.compactMap { $0.identifier as? String }
+        let visibleIDs = visible.compactMap { $0.identifier as? String }
+        if currentIDs != visibleIDs {
+            for item in tabView.tabViewItems {
+                tabView.removeTabViewItem(item)
+            }
+            for item in visible {
+                tabView.addTabViewItem(item)
+            }
+        }
+        if let selectedID,
+           let selected = visible.first(where: { ($0.identifier as? String) == selectedID }) {
+            if tabView.selectedTabViewItem !== selected {
+                tabView.selectTabViewItem(selected)
+            }
+        } else if hadSelection {
+            if tabView.selectedTabViewItem !== systemTab {
+                tabView.selectTabViewItem(systemTab)
+            }
+        } else if let first = visible.first {
+            tabView.selectTabViewItem(first)
+        }
     }
 
     @objc private func speedSegmentChanged(_ sender: NSSegmentedControl) {

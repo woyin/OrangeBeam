@@ -17,8 +17,12 @@ enum RemoteStatusPresenter {
         status: RemoteStatus,
         battery: (level: UInt8, status: UInt8)?,
         stoppingRemote: Bool,
-        autoReconnect: Bool
+        autoReconnect: Bool,
+        enabled: Bool = true
     ) -> (NSColor, String) {
+        if !enabled {
+            return (.secondaryLabelColor, "Spotlight 功能已停用")
+        }
         switch status {
         case let .connected(transport):
             let suffix: String
@@ -31,14 +35,40 @@ enum RemoteStatusPresenter {
             }
             return (.systemGreen, "\(transport)已连接\(suffix)")
         case .connecting:
-            return (.systemOrange, "正在连接遥控器…")
+            return (.systemOrange, "正在连接 Spotlight…")
         case .reconnecting:
-            return (.systemOrange, "遥控器连接中断，正在自动重连…")
+            return (.systemOrange, "Spotlight 连接中断，正在自动重连…")
         case .waiting:
-            if stoppingRemote { return (.systemOrange, "正在断开遥控器…") }
+            if stoppingRemote { return (.systemOrange, "正在断开 Spotlight…") }
             return autoReconnect
-                ? (.systemOrange, "未找到遥控器，自动重试中")
-                : (.secondaryLabelColor, "已断开遥控器")
+                ? (.systemOrange, "未找到 Spotlight，自动重试中")
+                : (.secondaryLabelColor, "已断开 Spotlight")
+        }
+    }
+
+    /// Compact device-card label; the full status line remains the tooltip.
+    static func shortLine(
+        status: RemoteStatus,
+        battery: (level: UInt8, status: UInt8)?,
+        stoppingRemote: Bool,
+        autoReconnect: Bool,
+        enabled: Bool = true
+    ) -> String {
+        if !enabled {
+            return "已停用"
+        }
+        switch status {
+        case let .connected(transport):
+            let prefix = transport.isEmpty ? "已连接" : transport + "已连接"
+            if let battery { return "\(prefix) · \(battery.level)%" }
+            return prefix
+        case .connecting:
+            return "连接中…"
+        case .reconnecting:
+            return "重连中…"
+        case .waiting:
+            if stoppingRemote { return "断开中…" }
+            return autoReconnect ? "未找到" : "已断开"
         }
     }
 
@@ -47,10 +77,14 @@ enum RemoteStatusPresenter {
         available: Bool?,
         note: String?,
         original: UInt16?,
-        actual: UInt16?
+        actual: UInt16?,
+        enabled: Bool = true
     ) -> String {
+        if !enabled {
+            return "Spotlight 功能已停用"
+        }
         guard case .connected = status else {
-            return "连接遥控器后生效"
+            return "连接 Spotlight 后生效"
         }
         if available == false {
             return "不可用：\(note ?? "设备未提供指针速度调节")"

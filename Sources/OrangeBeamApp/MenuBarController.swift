@@ -7,6 +7,10 @@ import OrangeBeamCore
 final class MenuBarController {
     struct Snapshot: Equatable {
         let statusTitle: String
+        let xiaomiStatusTitle: String
+        let spotlightMenuVisible: Bool
+        let spotlightSubmenuTitles: [String]
+        let topLevelTitles: [String]
         let effectTitle: String
         let updateTitle: String
         let timerTitle: String
@@ -14,8 +18,11 @@ final class MenuBarController {
         let selectedEffectIndex: Int?
     }
 
+    private let menu: NSMenu
     private let statusItem: NSStatusItem
     private let statusMenuItem: NSMenuItem
+    private let xiaomiStatusMenuItem: NSMenuItem
+    private let spotlightMenuItem: NSMenuItem
     private let effectMenuItem: NSMenuItem
     private let effectItems: [NSMenuItem]
     private let timerItem: NSMenuItem
@@ -28,6 +35,9 @@ final class MenuBarController {
         let statusLine = NSMenuItem(title: "", action: nil, keyEquivalent: "")
         statusLine.isEnabled = false
         menu.addItem(statusLine)
+        let xiaomiStatusLine = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+        xiaomiStatusLine.isEnabled = false
+        menu.addItem(xiaomiStatusLine)
 
         func item(_ title: String, _ action: Selector, _ key: String, in menu: NSMenu) -> NSMenuItem {
             let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
@@ -46,10 +56,19 @@ final class MenuBarController {
         }
         let effectParent = NSMenuItem(title: "", action: nil, keyEquivalent: "")
         effectParent.submenu = effects
-        menu.addItem(effectParent)
 
-        menu.addItem(NSMenuItem.separator())
-        let timer = item("开始计时", #selector(AppController.toggleTimerMenu(_:)), "", in: menu)
+        // Presentation effects and timer belong to Spotlight and appear only
+        // while a remote is connected. The classroom countdown is a standalone
+        // tool and stays reachable even when Spotlight is disabled.
+        let spotlightMenu = NSMenu()
+        spotlightMenu.autoenablesItems = false
+        spotlightMenu.addItem(effectParent)
+        spotlightMenu.addItem(NSMenuItem.separator())
+        let timer = item("开始计时", #selector(AppController.toggleTimerMenu(_:)), "", in: spotlightMenu)
+        let spotlightParent = NSMenuItem(title: "Spotlight", action: nil, keyEquivalent: "")
+        spotlightParent.submenu = spotlightMenu
+        menu.addItem(spotlightParent)
+
         _ = item("课堂倒计时…", #selector(AppController.toggleCountdownMenu(_:)), "", in: menu)
         menu.addItem(NSMenuItem.separator())
         _ = item("控制面板…", #selector(AppController.showControlsAction(_:)), ",", in: menu)
@@ -66,8 +85,11 @@ final class MenuBarController {
         }
         status.menu = menu
 
+        self.menu = menu
         self.statusItem = status
         self.statusMenuItem = statusLine
+        self.xiaomiStatusMenuItem = xiaomiStatusLine
+        self.spotlightMenuItem = spotlightParent
         self.effectMenuItem = effectParent
         self.effectItems = effectItems
         self.timerItem = timer
@@ -77,6 +99,12 @@ final class MenuBarController {
     var snapshot: Snapshot {
         Snapshot(
             statusTitle: statusMenuItem.title,
+            xiaomiStatusTitle: xiaomiStatusMenuItem.title,
+            spotlightMenuVisible: !spotlightMenuItem.isHidden,
+            spotlightSubmenuTitles: spotlightMenuItem.submenu?.items.map(\.title) ?? [],
+            topLevelTitles: menu.items
+                .filter { !$0.isSeparatorItem && !$0.isHidden }
+                .map(\.title),
             effectTitle: effectMenuItem.title,
             updateTitle: updateItem.title,
             timerTitle: timerItem.title,
@@ -85,9 +113,19 @@ final class MenuBarController {
         )
     }
 
-    func refresh(status: String, effect: Effect, updateVersion: String?) {
-        statusMenuItem.title = "● \(status)"
-        effectMenuItem.title = "特效：\(effectName(effect))"
+    func refresh(
+        status: String,
+        spotlightColor: NSColor,
+        xiaomiStatus: String,
+        xiaomiColor: NSColor,
+        effect: Effect,
+        updateVersion: String?,
+        spotlightConnected: Bool
+    ) {
+        Self.applyStatus(statusMenuItem, device: "Spotlight", status: status, color: spotlightColor)
+        Self.applyStatus(xiaomiStatusMenuItem, device: "小米遥控器", status: xiaomiStatus, color: xiaomiColor)
+        spotlightMenuItem.isHidden = !spotlightConnected
+        effectMenuItem.title = "演示效果：\(effectName(effect))"
         updateItem.title = updateVersion.map { "有新版本 \($0)…" } ?? "检查更新…"
         let selected = EFFECTS.firstIndex(of: effect) ?? 0
         for (index, item) in effectItems.enumerated() {
@@ -117,6 +155,27 @@ final class MenuBarController {
 
     func retire() {
         NSStatusBar.system.removeStatusItem(statusItem)
+    }
+
+    private static func deviceStatusTitle(device: String, status: String) -> String {
+        let trimmed = status.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.contains(device) ? "● \(trimmed)" : "● \(device)：\(trimmed)"
+    }
+
+    private static func applyStatus(
+        _ item: NSMenuItem,
+        device: String,
+        status: String,
+        color: NSColor
+    ) {
+        let title = deviceStatusTitle(device: device, status: status)
+        item.attributedTitle = NSAttributedString(
+            string: title,
+            attributes: [
+                .font: NSFont.menuFont(ofSize: 0),
+                .foregroundColor: color,
+            ]
+        )
     }
 
     /// Menu bar glyph: the app icon's lamp, light cone and pool as a template

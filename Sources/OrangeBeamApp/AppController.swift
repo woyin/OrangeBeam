@@ -5,11 +5,11 @@ import Foundation
 import OrangeBeamCore
 import QuartzCore
 
-/// Localized product name: 橙现 for Chinese, Orange Beam otherwise (Finder
-/// uses the bundle's InfoPlist.strings for the menu bar title).
+/// Product name shown throughout the app. The UI is Chinese-only, so the
+/// display name stays 橙现 on every system language (Finder and the privacy
+/// lists use InfoPlist.strings for the same name).
 func orangeBeamAppName() -> String {
-    let chinese = Locale.preferredLanguages.first?.hasPrefix("zh") ?? false
-    return chinese ? "橙现" : "Orange Beam"
+    "橙现"
 }
 
 /// Where the shop window posts when a duplicate launch asks it to come forward.
@@ -25,12 +25,20 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
     private let start = ContinuousClock.now
     private let initialDemo: (effect: Effect, seconds: UInt64)?
     private var settings: Settings
+    private var xiaomiSettings: XiaomiRemoteSettings
+    private var voiceSettings: VoiceInputSettings
+    private var xiaomiModel: String?
     private var presentation: Presentation
     private let capture = ScreenCapture()
     private var overlays: OverlayWindowController?
     private let countdown = CountdownCoordinator()
     private let effects = EffectsCoordinator(captureAllowed: hasScreenCapturePermission())
     private let remote = RemoteSessionCoordinator(unrestored: AppStorage.loadUnrestored())
+
+    private let xiaomi: XiaomiRemoteCoordinator
+    private let voice: VoiceInputCoordinator
+    private let audioDriverInstaller = AudioDriverInstaller()
+    private var audioDriverBusy = false
     private var hotkeys: HotkeyManager?
     private let cursor = CursorHider()
     private var panel: ControlPanel?
@@ -98,8 +106,33 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
         state.radius = loaded.radius
         state.shade = loaded.shade
         state.zoom = loaded.zoom
+        state.laserSize = loaded.laserSize
+        state.boxBorder = loaded.boxBorder
         self.presentation = state
+        let loadedXiaomi = AppStorage.loadXiaomiSettings()
+        let loadedVoice = AppStorage.loadVoiceSettings()
+        self.xiaomiSettings = loadedXiaomi
+        self.voiceSettings = loadedVoice
+        self.xiaomi = XiaomiRemoteCoordinator(
+            settings: loadedXiaomi,
+            recoveryURL: AppStorage.xiaomiHIDRecoveryURL
+        )
+        self.voice = VoiceInputCoordinator(settings: loadedVoice)
         super.init()
+        xiaomi.delegate = self
+        voice.delegate = self
+        xiaomi.onVoiceKey = { [weak self] pressed in
+            self?.voice.handleVoiceKey(pressed: pressed)
+        }
+        voice.onMappingNeedsUpdate = { [weak self] in
+            self?.applyVoiceMapping()
+        }
+        voice.onSettingsChanged = { [weak self] settings in
+            guard let self else { return }
+            self.voiceSettings = settings
+            self.saveVoiceSettings()
+            self.applyVoiceMapping()
+        }
         effects.environment = self
         remote.environment = self
         countdown.environment = self
@@ -135,13 +168,34 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
             refreshMenu()
         } else {
             showControls()
-            remote.start()
+            if settings.spotlightEnabled {
+                remote.start()
+            } else {
+                remote.setEnabled(false)
+            }
+            if settings.xiaomiEnabled {
+                applyVoiceMapping()
+                xiaomi.start()
+                voice.start()
+            } else {
+                voice.setFeatureEnabled(false)
+                xiaomi.setFeatureEnabled(false)
+            }
+            requestRequiredPermissionsIfNeeded()
         }
         installTimer(fast: false)
         tick()
     }
 
+    func applicationDidBecomeActive(_ notification: Notification) {
+        // The user may have just toggled a privacy switch and switched back.
+        refreshPanel(permissions: true)
+        xiaomi.refreshPermissionState()
+    }
+
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        xiaomi.stop()
+        voice.stop()
         guard remote.shouldDelayTermination else { return .terminateNow }
         closing = true
         frameTimer?.invalidate()
@@ -164,6 +218,8 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
                 overlay.retire()
             }
         }
+        xiaomi.stop()
+        voice.stop()
         countdown.retire()
         toast.retire()
         menuBar?.retire()
@@ -311,11 +367,15 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
     // MARK: Menu bar
 
     private func refreshMenu() {
-        let (_, status) = remoteStatusLine()
+        let (spotlightColor, status) = remoteStatusLine()
         menuBar?.refresh(
             status: status,
+            spotlightColor: spotlightColor,
+            xiaomiStatus: xiaomi.statusText,
+            xiaomiColor: xiaomi.isConnected ? .systemGreen : .secondaryLabelColor,
             effect: presentation.effect,
-            updateVersion: updates.availableUpdate?.version
+            updateVersion: updates.availableUpdate?.version,
+            spotlightConnected: remote.isConnected
         )
     }
 
@@ -324,8 +384,15 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
 
     private func showControls() {
         if panel == nil {
-            let created = ControlPanel(settings: settings)
+            let created = ControlPanel(
+                settings: settings,
+                xiaomi: xiaomiSettings,
+                voice: voiceSettings,
+                xiaomiDelegate: self,
+                voiceDelegate: self
+            )
             created.delegate = self
+            created.setXiaomiModel(xiaomiModel)
             panel = created
         }
         refreshPanel(permissions: true)
@@ -335,8 +402,17 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
     private func refreshPanel(permissions: Bool) {
         guard let panel else { return }
         let (color, text) = remoteStatusLine()
-        panel.setStatus(color: color, text: text)
-        panel.setConnectButton(connected: remote.hasSession)
+        panel.setStatus(
+            color: color,
+            text: text,
+            shortText: RemoteStatusPresenter.shortLine(
+                status: remote.status,
+                battery: remote.battery,
+                stoppingRemote: remote.isStopping,
+                autoReconnect: remote.autoReconnect,
+                enabled: remote.isEnabled
+            )
+        )
         panel.setEffect(presentation.effect)
         panel.setMessage(message)
         let elapsed = talkTimer.elapsed(now)
@@ -344,8 +420,153 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
         panel.setUpdateStatus(updates.statusLine())
         panel.setPointerReadback(pointerReadbackText(), actual: remote.pointerSpeedActual, original: remote.pointerSpeedOriginal)
         panel.setCountdown(countdown.currentState, now: now)
+        panel.setXiaomiStatus(xiaomi.statusText)
+        panel.setXiaomiHeaderStatus(
+            color: xiaomi.isConnected ? .systemGreen : .secondaryLabelColor,
+            text: xiaomi.statusText,
+            shortText: xiaomi.shortStatusText
+        )
+        panel.setVoiceStatus(voice.statusText)
+        let selectedVoiceUID = voiceSettings.driverMode == .bundled
+            ? nil
+            : (voiceSettings.deviceUID.isEmpty ? nil : voiceSettings.deviceUID)
+        panel.setVoiceDevices(voice.audioDevices, selectedUID: selectedVoiceUID)
+        panel.setVoiceInputSources(
+            voice.inputSources,
+            selectedID: voiceSettings.targetInputSourceID.isEmpty ? nil : voiceSettings.targetInputSourceID
+        )
+        updateVoiceDriverUI()
         if permissions {
             panel.setPermissions((0..<panelPermissions.count).map { permissionGranted(slot: $0) })
+            xiaomi.refreshPermissionState()
+        }
+    }
+
+    private func requestRequiredPermissionsIfNeeded() {
+        guard settings.xiaomiEnabled else { return }
+        let needsInputMonitoring = xiaomiSettings.enabled || voiceSettings.enabled
+        if needsInputMonitoring && !inputMonitoringGranted() {
+            let granted = requestInputMonitoring()
+            logStandardError("PERMISSION request inputMonitoring granted=\(granted)")
+        }
+        let needsAccessibility = xiaomiSettings.enabled ||
+            (voiceSettings.enabled && (voiceSettings.voiceKeyMode.requiresAccessibility || voiceSettings.requiresFunctionTap))
+        if needsAccessibility && !KeyboardInjector.hasAccessibilityPermission() {
+            let granted = KeyboardInjector.requestAccessibilityPermission()
+            logStandardError("PERMISSION request accessibility granted=\(granted)")
+        }
+    }
+
+    private func updateVoiceDriverUI() {
+        guard let panel, !audioDriverBusy else { return }
+        let devices = voice.audioDevices
+        switch voiceSettings.driverMode {
+        case .existing:
+            let existing = VirtualAudioOutput.existingDevices(from: devices)
+            if existing.isEmpty {
+                panel.setVoiceDriverStatus(
+                    "未找到现有虚拟音频设备；请安装 BlackHole 2ch 或 MiRemoteV 2ch。",
+                    actionTitle: "安装说明…",
+                    actionEnabled: true
+                )
+            } else {
+                let selected = existing.first(where: { $0.uid == voiceSettings.deviceUID }) ?? existing[0]
+                panel.setVoiceDriverStatus("现有驱动：\(selected.name)", actionTitle: nil, actionEnabled: false)
+            }
+        case .bundled:
+            if let bundled = VirtualAudioOutput.bundledDevice(from: devices) {
+                panel.setVoiceDriverStatus(
+                    "橙现驱动已安装并加载：\(bundled.name)",
+                    actionTitle: "卸载驱动…",
+                    actionEnabled: true
+                )
+            } else if audioDriverInstaller.isInstalled {
+                panel.setVoiceDriverStatus(
+                    "橙现驱动已安装但尚未加载；请重启音频服务或 Mac。",
+                    actionTitle: "卸载驱动…",
+                    actionEnabled: true
+                )
+            } else {
+                panel.setVoiceDriverStatus(
+                    "橙现自带驱动未安装（全开源，内置在应用中）。",
+                    actionTitle: "安装驱动…",
+                    actionEnabled: true
+                )
+            }
+        }
+    }
+
+    private func scheduleVoiceDeviceRefresh() {
+        for delay in [0.4, 1.0, 2.0, 4.0] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self else { return }
+                self.voice.refreshAudioDevices()
+                self.refreshPanel(permissions: false)
+            }
+        }
+    }
+
+    private func installBundledAudioDriver() {
+        guard !audioDriverBusy else { return }
+        audioDriverBusy = true
+        panel?.setVoiceDriverStatus("正在安装橙现驱动；请在系统提示中输入管理员密码（可能显示为 osascript）…", actionTitle: nil, actionEnabled: false)
+        let installer = audioDriverInstaller
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let result: Result<String, Error>
+            do {
+                result = .success(try installer.install())
+            } catch {
+                result = .failure(error)
+            }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.audioDriverBusy = false
+                switch result {
+                case .success(let output):
+                    let summary = output.replacingOccurrences(of: "\n", with: " · ")
+                    self.setMessage(summary.isEmpty ? "橙现音频驱动已安装" : summary)
+                    self.voice.refreshAudioDevices()
+                    self.scheduleVoiceDeviceRefresh()
+                case .failure(let error):
+                    self.setMessage("安装橙现音频驱动失败：\(error)")
+                }
+                self.refreshPanel(permissions: false)
+            }
+        }
+    }
+
+    private func uninstallBundledAudioDriver() {
+        guard !audioDriverBusy else { return }
+        let alert = NSAlert()
+        alert.messageText = "卸载橙现音频驱动？"
+        alert.informativeText = "卸载后会移除 OrangeBeam 2ch 虚拟音频设备；正在使用它的语音工具需要改选其他输入。"
+        alert.addButton(withTitle: "卸载")
+        alert.addButton(withTitle: "取消")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        audioDriverBusy = true
+        panel?.setVoiceDriverStatus("正在卸载橙现驱动；请在系统提示中输入管理员密码（可能显示为 osascript）…", actionTitle: nil, actionEnabled: false)
+        let installer = audioDriverInstaller
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let result: Result<String, Error>
+            do {
+                result = .success(try installer.uninstall())
+            } catch {
+                result = .failure(error)
+            }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.audioDriverBusy = false
+                switch result {
+                case .success(let output):
+                    let summary = output.replacingOccurrences(of: "\n", with: " · ")
+                    self.setMessage(summary.isEmpty ? "橙现音频驱动已卸载" : summary)
+                    self.voice.refreshAudioDevices()
+                    self.scheduleVoiceDeviceRefresh()
+                case .failure(let error):
+                    self.setMessage("卸载橙现音频驱动失败：\(error)")
+                }
+                self.refreshPanel(permissions: false)
+            }
         }
     }
 
@@ -360,7 +581,8 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
             status: remote.status,
             battery: remote.battery,
             stoppingRemote: remote.isStopping,
-            autoReconnect: remote.autoReconnect
+            autoReconnect: remote.autoReconnect,
+            enabled: remote.isEnabled
         )
     }
 
@@ -370,14 +592,16 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
             available: remote.pointerSpeedAvailable,
             note: remote.pointerSpeedNote,
             original: remote.pointerSpeedOriginal,
-            actual: remote.pointerSpeedActual
+            actual: remote.pointerSpeedActual,
+            enabled: remote.isEnabled
         )
     }
 
     private func permissionGranted(slot: Int) -> Bool {
         switch slot {
         case 0: return inputMonitoringGranted()
-        case 1: return CGPreflightPostEventAccess()
+        case 1: return KeyboardInjector.hasAccessibilityPermission()
+        case 3: return bluetoothGranted()
         default: return hasScreenCapturePermission()
         }
     }
@@ -456,11 +680,6 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
 
     // MARK: ControlPanelDelegate
 
-    func panelConnectToggled() {
-        guard !closing else { return }
-        remote.toggleConnection()
-    }
-
     func panelCycleChanged(slot: Int, enabled: Bool) {
         guard EFFECTS.indices.contains(slot) else { return }
         if enabled && EFFECTS[slot] == .magnify {
@@ -491,6 +710,22 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
         let value = nearestZoom(zoom)
         presentation.zoom = value
         settings.zoom = value
+        saveSettings()
+        tick()
+    }
+
+    func panelLaserSizeChanged(_ size: Double) {
+        let value = clampLaserSize(size)
+        presentation.laserSize = value
+        settings.laserSize = value
+        saveSettings()
+        tick()
+    }
+
+    func panelBoxBorderChanged(_ width: Double) {
+        let value = clampBoxBorder(width)
+        presentation.boxBorder = value
+        settings.boxBorder = value
         saveSettings()
         tick()
     }
@@ -546,12 +781,12 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
         }
         saveSettings()
         guard remote.hasSession else {
-            setMessage("指针速度已保存；连接遥控器后生效。")
+            setMessage("指针速度已保存；连接 Spotlight 后生效。")
             refreshPanel(permissions: false)
             return
         }
         if !remote.setPointerSpeed(preset: preset, customPercent: settings.pointerSpeedCustom) {
-            setMessage("遥控器已断开，速度设置将在重新连接后生效。")
+            setMessage("Spotlight 已断开，速度设置将在重新连接后生效。")
         }
     }
 
@@ -560,7 +795,15 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
         case 0:
             requestInputMonitoring()
         case 1:
-            _ = CGRequestPostEventAccess()
+            _ = KeyboardInjector.requestAccessibilityPermission()
+            if usesSystemAppProtectionOverride {
+                openURL("x-apple.systempreferences:com.apple.preference.security")
+                setMessage("请在「隐私与安全性 → 系统与 App 保护覆盖」中点 + 添加 \(orangeBeamAppName())，允许后回到本应用。")
+                refreshPanel(permissions: true)
+                return
+            }
+        case 3:
+            requestBluetoothPermission()
         default:
             _ = requestScreenCapturePermission()
         }
@@ -582,9 +825,54 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
         updates.rescheduleNow()
     }
 
+    func panelSpotlightEnabledChanged(_ enabled: Bool) {
+        settings.spotlightEnabled = enabled
+        saveSettings()
+        remote.setEnabled(enabled)
+        setMessage(enabled ? "Spotlight 功能已启用，正在连接。" : "Spotlight 功能已停用。")
+        refreshPanel(permissions: false)
+        refreshMenu()
+    }
+
+    func panelXiaomiEnabledChanged(_ enabled: Bool) {
+        settings.xiaomiEnabled = enabled
+        saveSettings()
+        if enabled {
+            applyVoiceMapping()
+            xiaomi.setFeatureEnabled(true)
+            voice.setFeatureEnabled(true)
+            requestRequiredPermissionsIfNeeded()
+            setMessage("小米遥控器功能已启用，正在连接。")
+        } else {
+            voice.setFeatureEnabled(false)
+            xiaomi.setFeatureEnabled(false)
+            setMessage("小米遥控器功能已停用。")
+        }
+        refreshPanel(permissions: false)
+        refreshMenu()
+    }
+
     private func saveSettings() {
         do { try AppStorage.saveSettings(settings) }
         catch { setMessage("设置未能保存：\(errorMessage(error))") }
+    }
+
+    private func saveXiaomiSettings() {
+        do { try AppStorage.saveXiaomiSettings(xiaomiSettings) }
+        catch { setMessage("设置未能保存：\(errorMessage(error))") }
+    }
+
+    private func saveVoiceSettings() {
+        do { try AppStorage.saveVoiceSettings(voiceSettings) }
+        catch { setMessage("设置未能保存：\(errorMessage(error))") }
+    }
+
+    private func applyVoiceMapping() {
+        xiaomi.updateVoiceMapping(
+            voiceKeyMode: voiceSettings.voiceKeyMode,
+            voiceEnabled: voiceSettings.enabled,
+            functionTapEnabled: voiceSettings.requiresFunctionTap
+        )
     }
 }
 
@@ -793,5 +1081,135 @@ extension AppController: RemoteSessionEnvironment {
 
     func remoteReplyToTermination() {
         NSApplication.shared.reply(toApplicationShouldTerminate: true)
+    }
+}
+
+/// AppKit-side effects for the Xiaomi remote coordinator.
+extension AppController: XiaomiRemoteCoordinatorDelegate {
+    func xiaomiCoordinator(_ coordinator: XiaomiRemoteCoordinator, didChangeStatus status: String) {
+        panel?.setXiaomiStatus(status)
+        panel?.setXiaomiHeaderStatus(
+            color: coordinator.isConnected ? .systemGreen : .secondaryLabelColor,
+            text: status,
+            shortText: coordinator.shortStatusText
+        )
+        refreshMenu()
+    }
+
+    func xiaomiCoordinator(_ coordinator: XiaomiRemoteCoordinator, didChangeConnection connected: Bool) {
+        refreshPanel(permissions: false)
+        refreshMenu()
+    }
+}
+
+/// AppKit-side effects for the voice input coordinator.
+extension AppController: VoiceInputCoordinatorDelegate {
+    func voiceCoordinator(_ coordinator: VoiceInputCoordinator, didChangeStatus status: String) {
+        panel?.setVoiceStatus(status)
+    }
+
+    func voiceCoordinator(
+        _ coordinator: VoiceInputCoordinator,
+        didChangeDevices devices: [AudioOutputDevice],
+        selectedUID: String?
+    ) {
+        panel?.setVoiceDevices(devices, selectedUID: selectedUID)
+        if voiceSettings.driverMode == .existing,
+           let selectedUID, !selectedUID.isEmpty, voiceSettings.deviceUID != selectedUID {
+            voiceSettings.deviceUID = selectedUID
+            saveVoiceSettings()
+            panel?.applyVoice(voiceSettings)
+        }
+        updateVoiceDriverUI()
+    }
+
+    func voiceCoordinator(
+        _ coordinator: VoiceInputCoordinator,
+        didChangeInputSources sources: [VoiceInputSource],
+        selectedID: String?
+    ) {
+        panel?.setVoiceInputSources(sources, selectedID: selectedID)
+    }
+
+    func voiceCoordinator(_ coordinator: VoiceInputCoordinator, didChangeBLE state: XiaomiBLEState) {
+        // 状态已包含在 status 文本中。
+    }
+
+    func voiceCoordinator(_ coordinator: VoiceInputCoordinator, didIdentifyModel model: String?) {
+        xiaomiModel = model
+        panel?.setXiaomiModel(model)
+    }
+}
+
+/// Panel callbacks for the Xiaomi remote settings tab.
+extension AppController: XiaomiPanelDelegate {
+    func xiaomiPanelEnabledChanged(_ enabled: Bool) {
+        xiaomiSettings.enabled = enabled
+        saveXiaomiSettings()
+        xiaomi.update(settings: xiaomiSettings)
+        if enabled {
+            requestRequiredPermissionsIfNeeded()
+        }
+        refreshPanel(permissions: false)
+    }
+
+    func xiaomiPanelProfileChanged(_ profile: XiaomiRemoteProfile) {
+        xiaomiSettings.profile = profile.normalized()
+        saveXiaomiSettings()
+        xiaomi.update(settings: xiaomiSettings)
+    }
+
+    func xiaomiPanelResetDefaults() {
+        xiaomiSettings.profile = .defaultProfile
+        saveXiaomiSettings()
+        xiaomi.update(settings: xiaomiSettings)
+        panel?.applyXiaomi(xiaomiSettings)
+    }
+
+    func xiaomiPanelOpenVoiceSettings() {
+        panel?.selectVoiceSettings()
+    }
+}
+
+/// Panel callbacks for the voice input settings tab.
+extension AppController: VoicePanelDelegate {
+    func voicePanelSettingsChanged(_ settings: VoiceInputSettings) {
+        voiceSettings = settings
+        saveVoiceSettings()
+        voice.update(settings: settings)
+        panel?.setVoiceKeyDisplayName(settings.voiceKeyDisplayName)
+        requestRequiredPermissionsIfNeeded()
+        updateVoiceDriverUI()
+    }
+
+    func voicePanelRefreshDevices() {
+        voice.refreshAudioDevices()
+        updateVoiceDriverUI()
+        refreshPanel(permissions: false)
+    }
+
+    func voicePanelRefreshInputSources() {
+        voice.refreshInputSources()
+    }
+
+    func voicePanelTestTone() {
+        voice.playTestTone()
+    }
+
+    func voicePanelDriverAction() {
+        guard !audioDriverBusy else { return }
+        switch voiceSettings.driverMode {
+        case .existing:
+            if VirtualAudioOutput.existingDevices(from: voice.audioDevices).isEmpty,
+               let url = URL(string: "https://github.com/ExistentialAudio/BlackHole") {
+                NSWorkspace.shared.open(url)
+            }
+        case .bundled:
+            if audioDriverInstaller.isInstalled {
+                uninstallBundledAudioDriver()
+            } else {
+                installBundledAudioDriver()
+            }
+        }
     }
 }

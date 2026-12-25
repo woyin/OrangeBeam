@@ -120,7 +120,7 @@ final class HIDReportQueue {
         defer { condition.unlock() }
         guard failure == nil else { return }
         if pending.count == Self.capacity {
-            endLocked("遥控器输入队列溢出，请重新连接。")
+            endLocked("Spotlight 输入队列溢出，请重新连接。")
         } else {
             pending.append(bytes)
             condition.signal()
@@ -236,7 +236,7 @@ final class HIDDeviceSession: RemoteDeviceSession {
 
         if shouldRun { CFRunLoopRun() }
 
-        reports.end("遥控器输入已关闭。")
+        reports.end("Spotlight 输入已关闭。")
         IOHIDDeviceRegisterRemovalCallback(device, nil, nil)
 
         IOHIDDeviceRegisterInputReportCallback(
@@ -270,7 +270,7 @@ final class HIDDeviceSession: RemoteDeviceSession {
     }
 
     func removed() {
-        reports.end("遥控器已断开。")
+        reports.end("Spotlight 已断开。")
         if let loop = CFRunLoopGetCurrent() { CFRunLoopStop(loop) }
     }
 
@@ -332,7 +332,7 @@ final class HIDDeviceSession: RemoteDeviceSession {
         condition.broadcast()
         condition.unlock()
 
-        reports.end("遥控器输入已关闭。")
+        reports.end("Spotlight 输入已关闭。")
         if let loop {
             CFRunLoopPerformBlock(loop, CFRunLoopMode.defaultMode.rawValue) { CFRunLoopStop(loop) }
             CFRunLoopWakeUp(loop)

@@ -110,12 +110,26 @@ final class CountdownOverlay: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     private let restart = NSButton(title: "重开", target: nil, action: nil)
     private let subtract = NSButton(title: "−1 分钟", target: nil, action: nil)
     private let add = NSButton(title: "+1 分钟", target: nil, action: nil)
+    private let presentationPopup = NSPopUpButton(frame: .zero, pullsDown: false)
     private let preferences: UserDefaults?
     private static let presetKey = "OrangeBeamClockPresets"
     private static let soundKey = "OrangeBeamClockSound"
     private static let overtimeKey = "OrangeBeamClockOvertime"
     private static let frameName = "OrangeBeamClassClock"
+    private static let presentationScreenKey = "OrangeBeamPresentationScreenID"
+    private static let compactSize = NSSize(width: 380, height: 150)
     private var standardFrame: NSRect?
+    private var expandedFrame: NSRect?
+    private var hudFrame: NSRect?
+    private var compact = false
+    private var active = false
+    private var screenObserver: NSObjectProtocol?
+    private var preferredPresentationID: UInt32?
+    private var resolvedPresentationID: UInt32?
+    private var resolvedPresenterID: UInt32?
+    private(set) var audienceWindow: OverlayPanel?
+    private var audienceView: CountdownAudienceView?
+    private var auxiliaryWindows: [UInt32: (window: OverlayPanel, view: CountdownAudienceView)] = [:]
     private let stop = NSButton(title: "结束计时", target: nil, action: nil)
     private var current: CountdownLook?
     private var editing = false
@@ -123,11 +137,15 @@ final class CountdownOverlay: NSObject, NSWindowDelegate, NSTextFieldDelegate {
 
     init(rememberFrame: Bool = true) {
         preferences = rememberFrame ? .standard : nil
+        if let number = preferences?.object(forKey: Self.presentationScreenKey) as? NSNumber,
+           number.uint32Value != 0 {
+            preferredPresentationID = number.uint32Value
+        }
         super.init()
         panel.title = "课堂倒计时"
         panel.isReleasedWhenClosed = false
         panel.delegate = self
-        panel.contentMinSize = NSSize(width: 480, height: 270)
+        panel.contentMinSize = NSSize(width: 540, height: 270)
         panel.isMovableByWindowBackground = true
         panel.appearance = NSAppearance(named: .darkAqua)
         panel.backgroundColor = NSColor(srgbRed: 0.065, green: 0.085, blue: 0.12, alpha: 1)
@@ -156,6 +174,12 @@ final class CountdownOverlay: NSObject, NSWindowDelegate, NSTextFieldDelegate {
             option.action = #selector(saveOptions)
             options.addArrangedSubview(option)
         }
+        presentationPopup.target = self
+        presentationPopup.action = #selector(presentationScreenChanged(_:))
+        presentationPopup.toolTip = "选择投影/观众屏；演示屏全屏半透明，本机屏显示小浮窗"
+        presentationPopup.translatesAutoresizingMaskIntoConstraints = false
+        presentationPopup.widthAnchor.constraint(equalToConstant: 168.0).isActive = true
+        options.addArrangedSubview(presentationPopup)
         soundOption.state = preferences?.bool(forKey: Self.soundKey) == true ? .on : .off
         overtimeOption.state = preferences?.bool(forKey: Self.overtimeKey) == true ? .on : .off
         for (button, action) in [(pause, #selector(togglePause)), (restart, #selector(restartTimer)),
@@ -189,15 +213,35 @@ final class CountdownOverlay: NSObject, NSWindowDelegate, NSTextFieldDelegate {
             time.centerXAnchor.constraint(equalTo: content.centerXAnchor),
             center
         ])
+        screenObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.screenConfigurationChanged()
+        }
+        refreshScreenLayout(showWindows: false)
+    }
+
+    deinit {
+        if let screenObserver {
+            NotificationCenter.default.removeObserver(screenObserver)
+        }
     }
 
     private var timeCenter: NSLayoutConstraint?
 
     func windowDidResize(_ notification: Notification) { fitDigits() }
 
+    func windowDidMove(_ notification: Notification) {
+        if compact && standardFrame == nil {
+            hudFrame = panel.frame
+        }
+    }
+
     private func fitDigits() {
         guard let size = panel.contentView?.bounds.size else { return }
-        let footer: CGFloat = editing ? 143 : 78
+        let footer: CGFloat = compact ? 48 : (editing ? 143 : 78)
         timeCenter?.constant = -footer / 2
         let sample = NSFont.monospacedDigitSystemFont(ofSize: 100, weight: .semibold)
         let width = (time.stringValue as NSString).size(withAttributes: [.font: sample]).width
@@ -205,18 +249,323 @@ final class CountdownOverlay: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         time.font = .monospacedDigitSystemFont(ofSize: max(14, fontSize.rounded(.down)), weight: .semibold)
     }
 
+    // MARK: Screen roles
+
+    private var screenSpecs: [CountdownScreenSpec] {
+        NSScreen.screens.enumerated().map { index, screen in
+            CountdownScreenSpec(
+                id: screenDisplayID(screen),
+                name: screen.localizedName,
+                frame: screen.frame,
+                isPrimary: index == 0
+            )
+        }
+    }
+
+    private func screen(withID id: UInt32?) -> NSScreen? {
+        guard let id else { return nil }
+        return NSScreen.screens.first(where: { screenDisplayID($0) == id })
+    }
+
+    private func presenterScreen() -> NSScreen {
+        screen(withID: resolvedPresenterID)
+            ?? NSScreen.screens.first
+            ?? NSScreen.main
+            ?? NSScreen.screens[0]
+    }
+
+    private func refreshPresentationPopup(_ specs: [CountdownScreenSpec]) {
+        presentationPopup.removeAllItems()
+        presentationPopup.addItem(withTitle: "演示屏幕：自动")
+        presentationPopup.lastItem?.representedObject = NSNumber(value: UInt32(0))
+        if specs.count <= 1 {
+            presentationPopup.isEnabled = false
+            presentationPopup.selectItem(at: 0)
+            return
+        }
+        presentationPopup.isEnabled = true
+        for spec in specs {
+            presentationPopup.addItem(withTitle: "演示屏幕：\(spec.name)")
+            presentationPopup.lastItem?.representedObject = NSNumber(value: spec.id)
+        }
+        let preferred = preferredPresentationID ?? 0
+        if let index = (0..<presentationPopup.numberOfItems).first(where: {
+            (presentationPopup.item(at: $0)?.representedObject as? NSNumber)?.uint32Value == preferred
+        }) {
+            presentationPopup.selectItem(at: index)
+        } else {
+            presentationPopup.selectItem(at: 0)
+        }
+    }
+
+    private func refreshScreenLayout(showWindows: Bool = true) {
+        let specs = screenSpecs
+        refreshPresentationPopup(specs)
+        applyScreenLayout(specs, showWindows: showWindows)
+    }
+
+    /// Applies a screen layout; tests supply synthetic specs to exercise the
+    /// multi-display window roles without extra physical monitors.
+    func applyScreenLayout(_ specs: [CountdownScreenSpec], showWindows: Bool = true) {
+        let presentation = CountdownScreenLayout.presentationScreenID(
+            specs: specs,
+            preferredID: preferredPresentationID
+        )
+        let presenter = CountdownScreenLayout.presenterScreenID(specs: specs, presentationID: presentation)
+        resolvedPresentationID = presentation
+        resolvedPresenterID = presenter
+        clampPresenterWindowToPresenterScreen()
+        guard showWindows && active else {
+            if !active { hideScreenWindows() }
+            return
+        }
+        ensureScreenWindows(specs: specs)
+        syncAudienceContent()
+    }
+
+    var auxiliaryWindowCount: Int { auxiliaryWindows.count }
+
+    private func clampPresenterWindowToPresenterScreen() {
+        let screen = presenterScreen()
+        let visible = screen.visibleFrame
+        let frame = panel.frame
+        if !frame.intersects(visible) {
+            let size = compact ? Self.compactSize : NSSize(width: 580, height: 330)
+            let centered = NSRect(
+                x: visible.midX - size.width / 2,
+                y: visible.midY - size.height / 2,
+                width: size.width,
+                height: size.height
+            )
+            panel.setFrame(constrain(centered, to: visible), display: true)
+        } else if compact && standardFrame == nil {
+            hudFrame = constrain(frame, to: visible)
+        }
+    }
+
+    private func constrain(_ frame: NSRect, to visible: NSRect) -> NSRect {
+        var result = frame
+        result.size.width = min(result.size.width, visible.width)
+        result.size.height = min(result.size.height, visible.height)
+        result.origin.x = min(max(result.origin.x, visible.minX), visible.maxX - result.size.width)
+        result.origin.y = min(max(result.origin.y, visible.minY), visible.maxY - result.size.height)
+        return result
+    }
+
+    private func defaultHUDFrame() -> NSRect {
+        let visible = presenterScreen().visibleFrame
+        let size = Self.compactSize
+        return NSRect(
+            x: visible.maxX - size.width - 24,
+            y: visible.maxY - size.height - 24,
+            width: size.width,
+            height: size.height
+        )
+    }
+
+    @objc private func presentationScreenChanged(_ sender: NSPopUpButton) {
+        let id = (sender.selectedItem?.representedObject as? NSNumber)?.uint32Value ?? 0
+        preferredPresentationID = id == 0 ? nil : id
+        if let preferences {
+            if id == 0 {
+                preferences.removeObject(forKey: Self.presentationScreenKey)
+            } else {
+                preferences.set(Int(id), forKey: Self.presentationScreenKey)
+            }
+        }
+        refreshScreenLayout()
+    }
+
+    private func screenConfigurationChanged() {
+        refreshScreenLayout()
+    }
+
+    private func makeCountdownWindow(compact: Bool) -> (OverlayPanel, CountdownAudienceView) {
+        let window = OverlayPanel(
+            contentRect: .zero,
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.isOpaque = false
+        window.backgroundColor = .clear
+        window.hasShadow = compact
+        window.ignoresMouseEvents = true
+        window.hidesOnDeactivate = false
+        window.level = overlayAboveScreenSaverLevel
+        window.collectionBehavior = [
+            .canJoinAllSpaces,
+            .fullScreenAuxiliary,
+            .stationary,
+            .ignoresCycle,
+        ]
+        window.animationBehavior = .none
+        window.title = "课堂倒计时"
+        let view = CountdownAudienceView(compact: compact)
+        window.contentView = view
+        return (window, view)
+    }
+
+    private func ensureScreenWindows(specs: [CountdownScreenSpec]? = nil) {
+        guard active else { return }
+        let specs = specs ?? screenSpecs
+        if let presentationID = resolvedPresentationID,
+           let spec = specs.first(where: { $0.id == presentationID }) {
+            if audienceWindow == nil {
+                let pair = makeCountdownWindow(compact: false)
+                audienceWindow = pair.0
+                audienceView = pair.1
+            }
+            audienceWindow?.setFrame(spec.frame, display: true)
+            audienceWindow?.orderFrontRegardless()
+            audienceWindow?.contentView?.layoutSubtreeIfNeeded()
+        } else {
+            audienceWindow?.orderOut(nil)
+        }
+
+        let auxiliaryIDs = CountdownScreenLayout.auxiliaryScreenIDs(
+            specs: specs,
+            presentationID: resolvedPresentationID,
+            presenterID: resolvedPresenterID
+        )
+        for id in Array(auxiliaryWindows.keys) where !auxiliaryIDs.contains(id) {
+            if let pair = auxiliaryWindows.removeValue(forKey: id) {
+                pair.window.orderOut(nil)
+                pair.window.close()
+            }
+        }
+        for id in auxiliaryIDs {
+            guard let spec = specs.first(where: { $0.id == id }) else { continue }
+            let pair: (window: OverlayPanel, view: CountdownAudienceView)
+            if let existing = auxiliaryWindows[id] {
+                pair = existing
+            } else {
+                pair = makeCountdownWindow(compact: true)
+                auxiliaryWindows[id] = pair
+            }
+            let size = NSSize(width: 280, height: 112)
+            let frame = NSRect(
+                x: spec.frame.midX - size.width / 2,
+                y: spec.frame.maxY - size.height - 48,
+                width: size.width,
+                height: size.height
+            )
+            pair.window.setFrame(frame, display: true)
+            pair.window.orderFrontRegardless()
+            pair.view.layoutSubtreeIfNeeded()
+        }
+    }
+
+    private func hideScreenWindows() {
+        audienceWindow?.orderOut(nil)
+        for pair in auxiliaryWindows.values {
+            pair.window.orderOut(nil)
+        }
+    }
+
+    private func syncAudienceContent() {
+        guard active else {
+            hideScreenWindows()
+            return
+        }
+        if resolvedPresentationID != nil && audienceWindow == nil {
+            ensureScreenWindows()
+        }
+        let red = time.textColor == .systemRed
+        let setup: Bool
+        if editing {
+            setup = true
+        } else if case .setup? = current {
+            setup = true
+        } else {
+            setup = false
+        }
+        let subtitle: String?
+        if editing {
+            subtitle = hint.isHidden ? nil : hint.stringValue
+        } else if let current {
+            subtitle = current.hint
+        } else {
+            subtitle = nil
+        }
+        let audienceAlpha: CGFloat = setup ? 0.38 : (red ? 0.55 : 0.50)
+        audienceView?.apply(
+            text: time.stringValue,
+            subtitle: subtitle,
+            red: red,
+            alpha: audienceAlpha
+        )
+        audienceView?.layoutSubtreeIfNeeded()
+        for pair in auxiliaryWindows.values {
+            pair.view.apply(text: time.stringValue, subtitle: subtitle, red: red, alpha: 0.78)
+            pair.view.layoutSubtreeIfNeeded()
+        }
+    }
+
+    // MARK: Compact presenter HUD
+
+    private func enterCompactMode() {
+        guard !compact else { return }
+        if standardFrame != nil { restoreWindowFrame() }
+        expandedFrame = panel.frame
+        compact = true
+        panel.setFrameAutosaveName("")
+        panel.styleMask.insert(.fullSizeContentView)
+        panel.titleVisibility = .hidden
+        panel.titlebarAppearsTransparent = true
+        panel.titlebarSeparatorStyle = .none
+        for button in [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton] {
+            panel.standardWindowButton(button)?.isHidden = true
+        }
+        panel.contentMinSize = NSSize(width: 300, height: 120)
+        hint.isHidden = true
+        tools.isHidden = true
+        let target = hudFrame ?? defaultHUDFrame()
+        panel.setFrame(constrain(target, to: presenterScreen().visibleFrame), display: true)
+        panel.layoutIfNeeded()
+        fitDigits()
+        updateTools()
+    }
+
+    private func enterExpandedMode() {
+        guard compact else { return }
+        if standardFrame != nil { restoreWindowFrame() }
+        hudFrame = panel.frame
+        compact = false
+        panel.styleMask.remove(.fullSizeContentView)
+        panel.titleVisibility = .visible
+        panel.titlebarAppearsTransparent = false
+        panel.titlebarSeparatorStyle = .automatic
+        for button in [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton] {
+            panel.standardWindowButton(button)?.isHidden = false
+        }
+        panel.contentMinSize = NSSize(width: 540, height: 270)
+        if let frame = expandedFrame {
+            panel.setFrame(constrain(frame, to: presenterScreen().visibleFrame), display: true)
+            expandedFrame = nil
+        }
+        if preferences != nil { panel.setFrameAutosaveName(Self.frameName) }
+        panel.layoutIfNeeded()
+        fitDigits()
+    }
+
     func open(minutes: UInt32, seconds: UInt32? = nil) {
+        active = true
         if current == nil && !editing {
             input.stringValue = seconds.map(CountdownLook.digits) ?? String(minutes)
             showEditor()
         }
+        refreshScreenLayout()
         if panel.isMiniaturized { panel.deminiaturize(nil) }
         NSApp.activate(ignoringOtherApps: true)
         panel.makeKeyAndOrderFront(nil)
         if editing { input.selectText(nil) }
+        syncAudienceContent()
     }
 
     private func showEditor() {
+        enterExpandedMode()
         editing = true
         current = nil
         tools.isHidden = true
@@ -228,6 +577,7 @@ final class CountdownOverlay: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         time.textColor = .white
         preview()
         fitDigits()
+        syncAudienceContent()
     }
 
     func controlTextDidChange(_ obj: Notification) { preview() }
@@ -237,6 +587,7 @@ final class CountdownOverlay: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         time.stringValue = CountdownLook.running(seconds: seconds ?? 0).text
         hint.stringValue = seconds == nil ? "请输入 1–99 分钟，或 00:01–99:59" : instruction
         fitDigits()
+        syncAudienceContent()
     }
 
     func control(_ control: NSControl, textView: NSTextView, doCommandBy command: Selector) -> Bool {
@@ -313,11 +664,15 @@ final class CountdownOverlay: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     @objc private func toggleScreenSize() {
         if standardFrame != nil {
             restoreWindowFrame()
-        } else if let screen = panel.screen ?? NSScreen.main {
+        } else {
+            let screen = compact ? presenterScreen() : (panel.screen ?? presenterScreen())
             standardFrame = panel.frame
+            if compact { hudFrame = panel.frame }
             panel.setFrameAutosaveName("")
             panel.setFrame(screen.frame, display: true)
+            if compact { panel.styleMask.insert(.fullSizeContentView) }
         }
+        fitDigits()
         updateTools()
     }
 
@@ -325,10 +680,15 @@ final class CountdownOverlay: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         guard let frame = standardFrame else { return }
         standardFrame = nil
         panel.setFrame(frame, display: true)
-        if preferences != nil { panel.setFrameAutosaveName(Self.frameName) }
+        if compact {
+            hudFrame = frame
+        } else if preferences != nil {
+            panel.setFrameAutosaveName(Self.frameName)
+        }
+        fitDigits()
     }
 
-    private func updateTools(inside: Bool? = nil) {
+    func updateTools(inside: Bool? = nil) {
         let pointerInside = panel.frame.contains(NSEvent.mouseLocation)
         if case .setup? = current {
             tools.isHidden = false
@@ -339,7 +699,9 @@ final class CountdownOverlay: NSObject, NSWindowDelegate, NSTextFieldDelegate {
 
     @objc private func reset() {
         onCancel?()
+        active = true
         showEditor()
+        refreshScreenLayout()
         panel.makeKeyAndOrderFront(nil)
         input.selectText(nil)
     }
@@ -347,8 +709,11 @@ final class CountdownOverlay: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     func windowWillClose(_ notification: Notification) {
         restoreWindowFrame()
         if current != nil { onCancel?() }
+        active = false
+        hideScreenWindows()
         editing = false
         current = nil
+        enterExpandedMode()
     }
 
     func update(state: Countdown, now: Double, adjust: AdjustHint = .pending) {
@@ -368,7 +733,13 @@ final class CountdownOverlay: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         guard current != look else { return }
         let wasIdle = current == nil
         current = look
+        active = true
         editing = false
+        if case .setup = look {
+            enterExpandedMode()
+        } else {
+            enterCompactMode()
+        }
         editor.isHidden = true
         quick.isHidden = true
         options.isHidden = true
@@ -394,21 +765,39 @@ final class CountdownOverlay: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         time.stringValue = look.text
         time.textColor = look.red ? .systemRed : .white
         hint.stringValue = look.hint ?? ""
-        hint.isHidden = look.hint == nil
+        hint.isHidden = look.hint == nil || compact
         fitDigits()
         if wasIdle && !panel.isVisible { panel.orderFrontRegardless() }
+        if audienceWindow == nil, resolvedPresentationID != nil { ensureScreenWindows() }
         updateTools()
+        syncAudienceContent()
     }
 
     func hide() {
         editing = false
         current = nil
+        active = false
         restoreWindowFrame()
         panel.orderOut(nil)
+        hideScreenWindows()
+        enterExpandedMode()
+        hint.isHidden = true
     }
 
     func retire() {
+        if let screenObserver {
+            NotificationCenter.default.removeObserver(screenObserver)
+            self.screenObserver = nil
+        }
         restoreWindowFrame()
+        hideScreenWindows()
+        audienceWindow?.close()
+        audienceWindow = nil
+        audienceView = nil
+        for pair in auxiliaryWindows.values {
+            pair.window.close()
+        }
+        auxiliaryWindows.removeAll()
         panel.delegate = nil
         panel.close()
     }

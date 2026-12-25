@@ -1,0 +1,214 @@
+import AppKit
+import Foundation
+@testable import OrangeBeamAppKit
+import OrangeBeamCore
+
+func runVirtualAudioOutputTests() {
+    runTest("virtual audio output preferred device selection") {
+        let miByUID = AudioOutputDevice(id: 1, uid: "MiRemoteV2ch_UID", name: "Other Name")
+        let miByName = AudioOutputDevice(id: 2, uid: "some-uid", name: "MiRemoteV 2ch")
+        let blackHoleByUID = AudioOutputDevice(id: 3, uid: "BlackHole2ch_UID", name: "Other")
+        let blackHoleByName = AudioOutputDevice(id: 4, uid: "other-uid", name: "BlackHole 2ch")
+        let other = AudioOutputDevice(id: 5, uid: "builtin", name: "MacBook Speakers")
+
+        checkEqual(VirtualAudioOutput.preferredDevice(from: [miByUID]), miByUID)
+        checkEqual(VirtualAudioOutput.preferredDevice(from: [miByName]), miByName)
+        checkEqual(VirtualAudioOutput.preferredDevice(from: [blackHoleByUID]), blackHoleByUID)
+        checkEqual(VirtualAudioOutput.preferredDevice(from: [blackHoleByName]), blackHoleByName)
+        checkEqual(
+            VirtualAudioOutput.preferredDevice(from: [blackHoleByName, other, miByName]),
+            miByName
+        )
+        checkEqual(VirtualAudioOutput.preferredDevice(from: [other]), nil)
+        checkEqual(VirtualAudioOutput.preferredDevice(from: []), nil)
+
+        let bundled = AudioOutputDevice(id: 6, uid: "OrangeBeam2ch_UID", name: "OrangeBeam 2ch")
+        let bundledByName = AudioOutputDevice(id: 7, uid: "renamed", name: "OrangeBeam 2ch")
+        checkEqual(VirtualAudioOutput.bundledDevice(from: [bundled, other]), bundled)
+        checkEqual(VirtualAudioOutput.bundledDevice(from: [bundledByName]), bundledByName)
+        checkEqual(VirtualAudioOutput.bundledDevice(from: [other]), nil)
+        checkEqual(VirtualAudioOutput.existingDevices(from: [other, blackHoleByName, miByUID]).map(\.uid),
+                   ["MiRemoteV2ch_UID", "other-uid"])
+        checkEqual(VirtualAudioOutput.devices(for: .existing, from: [other, blackHoleByName, miByUID, bundled]).map(\.uid),
+                   ["MiRemoteV2ch_UID", "other-uid"])
+        checkEqual(VirtualAudioOutput.devices(for: .bundled, from: [other, blackHoleByName, bundled]).map(\.uid),
+                   ["OrangeBeam2ch_UID"])
+        checkEqual(VirtualAudioOutput.devices(for: .bundled, from: [other]), [])
+        checkEqual(VirtualAudioOutput.preferredDevice(from: [other, blackHoleByName, bundled], mode: .existing), blackHoleByName)
+        checkEqual(VirtualAudioOutput.preferredDevice(from: [other, blackHoleByName, bundled], mode: .bundled), bundled)
+        checkEqual(VirtualAudioOutput.preferredDevice(from: [other], mode: .bundled), nil)
+
+        checkEqual(VirtualAudioOutput.targetDevice(from: [other, blackHoleByName, bundled], mode: .existing, deviceUID: "other-uid"), blackHoleByName)
+        checkEqual(VirtualAudioOutput.targetDevice(from: [other, blackHoleByName, bundled], mode: .existing, deviceUID: ""), blackHoleByName)
+        checkEqual(VirtualAudioOutput.targetDevice(from: [other, bundled], mode: .existing, deviceUID: ""), nil)
+        checkEqual(VirtualAudioOutput.targetDevice(from: [other, bundled], mode: .existing, deviceUID: "OrangeBeam2ch_UID"), nil)
+        checkEqual(VirtualAudioOutput.targetDevice(from: [other, blackHoleByName, bundled], mode: .bundled, deviceUID: "other-uid"), bundled)
+        checkEqual(VirtualAudioOutput.targetDevice(from: [other, blackHoleByName], mode: .bundled, deviceUID: "other-uid"), nil)
+    }
+
+    runTest("virtual audio output level percent clamping") {
+        let output = VirtualAudioOutput()
+        checkEqual(output.levelPercent, 100)
+        output.levelPercent = 2000
+        checkEqual(output.levelPercent, 1000)
+        output.levelPercent = -10
+        checkEqual(output.levelPercent, 0)
+        output.levelPercent = 250
+        checkEqual(output.levelPercent, 250)
+        check(output.isReady == false, "新实例不应处于 ready 状态")
+    }
+
+    runTest("voice panel driver mode and status wiring") {
+        func controls(in view: NSView) -> [NSControl] {
+            if let control = view as? NSControl { return [control] }
+            return view.subviews.flatMap { controls(in: $0) }
+        }
+        let existing = AudioOutputDevice(id: 1, uid: "MiRemoteV2ch_UID", name: "MiRemoteV 2ch")
+        let bundled = AudioOutputDevice(id: 2, uid: "OrangeBeam2ch_UID", name: "OrangeBeam 2ch")
+        let view = VoicePanelView(settings: VoiceInputSettings(driverMode: .bundled), delegate: nil)
+        view.setDevices([existing, bundled], selectedUID: "OrangeBeam2ch_UID")
+        view.setDriverStatus("橙现驱动已安装并加载：OrangeBeam 2ch", actionTitle: "卸载驱动…", actionEnabled: true)
+        view.layoutSubtreeIfNeeded()
+        let all = controls(in: view)
+        let popups = all.compactMap { $0 as? NSPopUpButton }
+        guard let driverPopup = popups.first(where: { $0.itemTitles.contains("橙现自带驱动（全开源）") }),
+              let devicePopup = popups.first(where: { $0.itemTitles.contains("OrangeBeam 2ch") }) else {
+            check(false, "missing driver/device popup")
+            return
+        }
+        checkEqual(driverPopup.indexOfSelectedItem, 1)
+        checkEqual(devicePopup.itemTitles, ["OrangeBeam 2ch"])
+        check(!devicePopup.isEnabled, "bundled device popup should be fixed")
+        let action = all.compactMap { $0 as? NSButton }.first(where: { $0.title == "卸载驱动…" })
+        check(action?.isHidden == false && action?.isEnabled == true, "bundled uninstall action should be visible")
+
+        view.apply(settings: VoiceInputSettings(driverMode: .existing))
+        view.setDevices([existing, bundled], selectedUID: "MiRemoteV2ch_UID")
+        view.setDriverStatus("现有驱动：MiRemoteV 2ch", actionTitle: nil, actionEnabled: false)
+        view.layoutSubtreeIfNeeded()
+        let allExisting = controls(in: view)
+        let popupsExisting = allExisting.compactMap { $0 as? NSPopUpButton }
+        guard let driverPopupExisting = popupsExisting.first(where: { $0.itemTitles.contains("橙现自带驱动（全开源）") }),
+              let devicePopupExisting = popupsExisting.first(where: { $0.itemTitles.contains("MiRemoteV 2ch") }) else {
+            check(false, "missing existing driver/device popup")
+            return
+        }
+        checkEqual(driverPopupExisting.indexOfSelectedItem, 0)
+        checkEqual(devicePopupExisting.itemTitles, ["MiRemoteV 2ch"])
+        check(devicePopupExisting.isEnabled, "existing device popup should be selectable")
+        let hiddenAction = allExisting.compactMap { $0 as? NSButton }.first(where: { $0.title == "卸载驱动…" })
+        check(hiddenAction == nil || hiddenAction?.isHidden == true, "existing mode action should be hidden")
+    }
+
+    runTest("voice trigger custom key UI and recorder sheet") {
+        func controls(in view: NSView) -> [NSControl] {
+            if let control = view as? NSControl { return [control] }
+            return view.subviews.flatMap { controls(in: $0) }
+        }
+        let f5 = RemoteKeyShortcut(keyCode: 96, modifierFlagsRawValue: 0, keyLabel: "F5")
+        let view = VoicePanelView(settings: VoiceInputSettings(voiceKeyMode: .custom, voiceCustomShortcut: f5), delegate: nil)
+        view.layoutSubtreeIfNeeded()
+        let all = controls(in: view)
+        guard let popup = all.compactMap({ $0 as? NSPopUpButton }).first(where: { $0.itemTitles.contains("自定义快捷键") }) else {
+            check(false, "missing voice key popup")
+            return
+        }
+        checkEqual(popup.itemTitles.last, "自定义快捷键")
+        checkEqual(popup.indexOfSelectedItem, VoiceKeyMode.allCases.count - 1)
+        let recordButton = all.compactMap { $0 as? NSButton }.first(where: { $0.title == "F5" })
+        check(recordButton?.isHidden == false, "custom shortcut button should be visible")
+
+        var saved: RemoteKeyShortcut?
+        let sheet = VoiceKeyRecorderSheetController(current: f5)
+        sheet.onSave = { saved = $0 }
+        guard let sheetContent = sheet.window.contentView else {
+            check(false, "missing recorder sheet content")
+            return
+        }
+        let saveButton = controls(in: sheetContent).compactMap { $0 as? NSButton }.first(where: { $0.title == "保存" })
+        check(saveButton?.isEnabled == true)
+        saveButton?.performClick(nil)
+        checkEqual(saved, f5)
+
+        var cancelled = false
+        let emptySheet = VoiceKeyRecorderSheetController(current: nil)
+        emptySheet.onCancel = { cancelled = true }
+        guard let emptyContent = emptySheet.window.contentView else {
+            check(false, "missing empty recorder sheet content")
+            return
+        }
+        let emptySave = controls(in: emptyContent).compactMap { $0 as? NSButton }.first(where: { $0.title == "保存" })
+        check(emptySave?.isEnabled == false)
+        let cancelButton = controls(in: emptyContent).compactMap { $0 as? NSButton }.first(where: { $0.title == "取消" })
+        cancelButton?.performClick(nil)
+        check(cancelled)
+    }
+
+    runTest("voice mode control only appears for Typeless") {
+        func controls(in view: NSView) -> [NSControl] {
+            if let control = view as? NSControl { return [control] }
+            return view.subviews.flatMap { controls(in: $0) }
+        }
+        let view = VoicePanelView(settings: VoiceInputSettings(tool: .other), delegate: nil)
+        view.layoutSubtreeIfNeeded()
+        let otherControls = controls(in: view)
+        guard let modePopup = otherControls.compactMap({ $0 as? NSPopUpButton })
+            .first(where: { $0.itemTitles == VoiceInputMode.allCases.map(\.displayName) }),
+              let hint = otherControls.compactMap({ $0 as? NSTextField })
+            .first(where: { $0.stringValue.contains("其他输入法") }) else {
+            check(false, "missing mode popup or hint label")
+            return
+        }
+        check(modePopup.isHiddenOrHasHiddenAncestor, "mode popup should be hidden for other tools")
+        check(!hint.isHiddenOrHasHiddenAncestor, "other-tool hint should be visible")
+
+        view.apply(settings: VoiceInputSettings(tool: .typeless))
+        view.layoutSubtreeIfNeeded()
+        check(!modePopup.isHiddenOrHasHiddenAncestor, "mode popup should appear for Typeless")
+        check(hint.isHiddenOrHasHiddenAncestor, "other-tool hint should be hidden for Typeless")
+
+        view.apply(settings: VoiceInputSettings(tool: .vokie))
+        view.layoutSubtreeIfNeeded()
+        check(modePopup.isHiddenOrHasHiddenAncestor, "mode popup should be hidden for Vokie")
+        check(!hint.isHiddenOrHasHiddenAncestor, "other-tool hint should be visible for Vokie")
+    }
+
+    if ProcessInfo.processInfo.environment["ORANGE_BEAM_TEST_AUDIO_LATENCY"] == "1" {
+        runTest("voice release stays bounded with queued audio and a rapid restart") {
+            let output = VirtualAudioOutput()
+            guard let device = VirtualAudioOutput.bundledDevice(from: VirtualAudioOutput.outputDevices()) else {
+                check(false, "OrangeBeam 2ch unavailable")
+                return
+            }
+            do { try output.configure(deviceID: device.id) } catch {
+                check(false, "audio setup failed \(error)")
+                return
+            }
+            defer { output.stop() }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+            var releases = [Int]()
+            for i in 0..<3 {
+                output.beginSession()
+                output.enqueue(samples: Array(repeating: 0, count: 16000))
+                output.endSession { releases.append(i) }
+                RunLoop.main.run(until: Date().addingTimeInterval(i == 1 ? 0.005 : 0.2))
+                if i == 0 { checkEqual(releases, [0]) }
+            }
+            checkEqual(releases.sorted(), [0, 1, 2])
+        }
+    }
+
+    runTest("virtual audio output unconfigured operations do not crash") {
+        let output = VirtualAudioOutput()
+        output.enqueue(samples: [0, 100, -100])
+        output.playTestTone(duration: 0.01)
+
+        var callbackCount = 0
+        output.endSession {
+            callbackCount += 1
+        }
+        RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+        checkEqual(callbackCount, 1)
+        output.stop()
+    }
+}

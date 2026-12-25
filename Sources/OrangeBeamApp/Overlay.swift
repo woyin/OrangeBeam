@@ -50,6 +50,8 @@ struct OverlayLook: Equatable {
     let effect: Effect
     let shade: CGFloat
     let zoom: CGFloat
+    let laserSize: CGFloat
+    let boxBorder: CGFloat
     /// Outside the feature is dimmed (spotlight, magnifier, box) or clear.
     let shaded: Bool
     let feature: CGRect?
@@ -85,6 +87,8 @@ func repaintRegion(
         && before.effect == after.effect
         && before.shade == after.shade
         && before.zoom == after.zoom
+        && before.laserSize == after.laserSize
+        && before.boxBorder == after.boxBorder
         && before.shaded == after.shaded
     if !backgroundUnchanged {
         return .full
@@ -141,6 +145,8 @@ final class OverlayView: NSView {
     var radius: CGFloat = DEFAULT_RADIUS
     var shade: CGFloat = DEFAULT_SHADE
     var zoom: CGFloat = 2.0
+    var laserSize: CGFloat = DEFAULT_LASER_SIZE
+    var boxBorder: CGFloat = DEFAULT_BOX_BORDER
     var image: NSImage?
     /// Logical point rectangle of the screen covered by `image` (nil = full bounds).
     var imageRect: NSRect?
@@ -169,7 +175,7 @@ final class OverlayView: NSView {
         case .laser:
             // Outer glow radius of the laser dot.
             shaded = false
-            feature = around(center, 17.0)
+            feature = around(center, laserSize)
         case .box:
             switch boxDraw {
             case .none:
@@ -194,6 +200,8 @@ final class OverlayView: NSView {
             effect: effect,
             shade: shade,
             zoom: zoom,
+            laserSize: laserSize,
+            boxBorder: boxBorder,
             shaded: shaded,
             feature: feature
         )
@@ -261,12 +269,13 @@ final class OverlayView: NSView {
                 NSColor(srgbRed: 0.0, green: 0.0, blue: 0.0, alpha: shade).setFill()
                 mask.fill()
                 let border = NSBezierPath(rect: rect)
-                border.lineWidth = 2.0
+                border.lineWidth = max(1.0, boxBorder)
                 NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.85).setStroke()
                 border.stroke()
             }
         case .laser:
-            let layers: [(CGFloat, CGFloat)] = [(17.0, 0.15), (11.0, 0.25), (6.0, 1.0)]
+            let scale = laserSize / 17.0
+            let layers: [(CGFloat, CGFloat)] = [(17.0 * scale, 0.15), (11.0 * scale, 0.25), (6.0 * scale, 1.0)]
             for (r, alpha) in layers {
                 NSColor(srgbRed: 1.0, green: 0.18, blue: 0.20, alpha: alpha).setFill()
                 NSBezierPath(
@@ -278,9 +287,10 @@ final class OverlayView: NSView {
                     )
                 ).fill()
             }
+            let dot = 2.0 * scale
             NSColor.white.setFill()
             NSBezierPath(
-                ovalIn: NSRect(x: center.x - 2.0, y: center.y - 2.0, width: 4.0, height: 4.0)
+                ovalIn: NSRect(x: center.x - dot, y: center.y - dot, width: dot * 2.0, height: dot * 2.0)
             ).fill()
         }
     }
@@ -329,7 +339,7 @@ final class Overlay {
             .ignoresCycle,
         ]
         panel.animationBehavior = .none
-        panel.title = "Orange Beam Overlay"
+        panel.title = "橙现覆盖层"
 
         let overlayView = OverlayView(frame: NSRect(origin: .zero, size: frame.size))
         // Pre-render the current effect centred on the screen while fully
@@ -338,6 +348,8 @@ final class Overlay {
         overlayView.radius = CGFloat(state.radius)
         overlayView.shade = CGFloat(state.shade)
         overlayView.zoom = CGFloat(state.zoom)
+        overlayView.laserSize = CGFloat(state.laserSize)
+        overlayView.boxBorder = CGFloat(state.boxBorder)
         overlayView.center = NSPoint(x: frame.size.width / 2.0, y: frame.size.height / 2.0)
         panel.contentView = overlayView
         panel.alphaValue = 0.0
@@ -440,6 +452,7 @@ final class Overlay {
         view.effect = .box
         view.boxDraw = draw
         view.shade = CGFloat(state.shade)
+        view.boxBorder = CGFloat(state.boxBorder)
         repaint(before: before, contentChanged: false)
     }
 
@@ -484,6 +497,8 @@ final class Overlay {
         view.radius = CGFloat(state.radius)
         view.shade = CGFloat(state.shade)
         view.zoom = CGFloat(state.zoom)
+        view.laserSize = CGFloat(state.laserSize)
+        view.boxBorder = CGFloat(state.boxBorder)
         // A new magnifier frame changes the circle's content in place.
         repaint(before: before, contentChanged: freshImage)
     }

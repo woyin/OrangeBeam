@@ -166,12 +166,17 @@ private final class RemoteCompletion {
             if !condition.wait(until: deadline) { break }
         }
         return outcome ?? RemoteOutcome(
-            error: "遥控器清理尚未完成；已保留恢复记录。", unrestored: recovery, timedOut: true
+            error: "Spotlight 清理尚未完成；已保留恢复记录。", unrestored: recovery, timedOut: true
         )
     }
 }
 
 // MARK: - Worker
+
+enum RemoteWorkerError: Error, Equatable {
+    /// No paired Spotlight HID interface is present; the app retries silently.
+    case deviceNotFound
+}
 
 /// Enumeration stays on AppKit's enduring main run loop; device I/O runs in a
 /// worker. macOS handles cursor motion, so only semantic state reaches the UI.
@@ -206,9 +211,7 @@ final class RemoteWorker {
             return leftRank < rightRank
         }
         guard let info = best else {
-            throw MessageError(
-                "未找到第一代 Spotlight；连接蓝牙或 USB 接收器后，点击连接遥控器。"
-            )
+            throw RemoteWorkerError.deviceNotFound
         }
 
         return start(unrestored: unrestored, pointerSpeed: pointerSpeed, isBluetooth: info.isBluetooth,
@@ -426,7 +429,7 @@ private final class RemoteRun {
             index: index,
             code: Self.reprogControlsV4
         ) else {
-            throw MessageError("遥控器未提供顶键控制功能。")
+            throw MessageError("Spotlight 未提供顶键控制功能。")
         }
         self.feature = feature
         buttons = ButtonReader(address: address, feature: feature, notify: notify)
@@ -562,7 +565,7 @@ private final class RemoteRun {
                     buttons?.clearHeld()
                     notify(
                         .message(
-                            "安全输入已开启（例如密码框获得焦点），遥控器暂停；离开密码框后自动恢复。"
+                            "安全输入已开启（例如密码框获得焦点），Spotlight 暂停；离开密码框后自动恢复。"
                         )
                     )
                 }
@@ -571,7 +574,7 @@ private final class RemoteRun {
             }
             if paused {
                 paused = false
-                notify(.message("安全输入已关闭，遥控器已恢复。"))
+                notify(.message("安全输入已关闭，Spotlight 已恢复。"))
             }
 
             guard let bytes = try session.readReport(100) else { continue }
@@ -692,7 +695,7 @@ private final class RemoteRun {
         try TemporaryTopButton.startOrAdopt(
             transport: transport, index: index, feature: feature, cid: cid, unrestored: leftover(cid),
             beforeWrite: { original in
-                guard !self.stop.isSet else { throw MessageError("遥控器正在停止") }
+                guard !self.stop.isSet else { throw MessageError("Spotlight 正在停止") }
                 try self.record(cid, original)
             },
             afterRollback: { self.forget(cid) }

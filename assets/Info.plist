@@ -2,8 +2,8 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
   <key>CFBundleIdentifier</key><string>io.github.woyin.orangebeam</string>
-  <key>CFBundleName</key><string>Orange Beam</string>
-  <key>CFBundleDisplayName</key><string>Orange Beam</string>
+  <key>CFBundleName</key><string>橙现</string>
+  <key>CFBundleDisplayName</key><string>橙现</string>
   <key>CFBundleDevelopmentRegion</key><string>en</string>
   <key>LSHasLocalizedDisplayName</key><true/>
   <key>CFBundleIconFile</key><string>AppIcon</string>
@@ -15,4 +15,6 @@
   <key>LSUIElement</key><true/>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSSupportsAutomaticTermination</key><false/>
+  <key>NSBluetoothAlwaysUsageDescription</key><string>连接小米遥控器并接收语音。</string>
+  <key>NSAppleEventsUsageDescription</key><string>切换系统浅色/深色外观。</string>
 </dict></plist>

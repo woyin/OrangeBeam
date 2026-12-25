@@ -13,13 +13,13 @@ private func qaTabs() throws {
           let tabs = root.arrangedSubviews.compactMap({ $0 as? NSTabView }).first else {
         throw MessageError("Missing tabs")
     }
-    let expectedTabs = ["演示特效", "遥控器", "计时", "通用"]
+    let expectedTabs = ["Spotlight", "小米遥控器", "系统"]
     guard tabs.tabViewItems.map(\.label) == expectedTabs else {
-        throw MessageError("Expected four settings pages, got \(tabs.tabViewItems.map(\.label))")
+        throw MessageError("Expected three settings pages, got \(tabs.tabViewItems.map(\.label))")
     }
 
     func controls(in view: NSView) -> [NSControl] {
-        if view.isHidden { return [] }
+        if view.isHidden || view is NSScroller { return [] }
         if let control = view as? NSControl { return [control] }
         return view.subviews.flatMap { controls(in: $0) }
     }
@@ -45,24 +45,61 @@ private func qaTabs() throws {
         }
     }
 
-    let requiredLabels = [["当前特效", "背景遮罩"], ["速度挡位", "长按下一页"],
-                          ["演讲计时", "课堂倒计时"], ["权限", "更新", "关于"]]
+    let requiredLabels = [
+        ["Spotlight 翻页器", "速度挡位", "长按下一页", "演示效果", "当前特效", "背景遮罩", "演讲计时", "课堂倒计时"],
+        ["小米遥控器", "双击间隔", "长按阈值", "语音输入", "语音触发键", "音频驱动", "虚拟音频设备"],
+        ["设备功能", "权限", "更新", "关于"],
+    ]
+    let effectCases: [(Effect, [String], [String])] = [
+        (.spotlight, ["光圈半径", "背景遮罩"], ["光点大小", "边框粗细", "放大倍数"]),
+        (.laser, ["光点大小"], ["光圈半径", "背景遮罩", "边框粗细", "放大倍数"]),
+        (.magnify, ["镜头半径", "背景遮罩", "放大倍数"], ["光点大小", "边框粗细"]),
+        (.box, ["边框粗细", "背景遮罩"], ["光圈半径", "光点大小", "放大倍数"]),
+    ]
+    for (effect, expected, unwanted) in effectCases {
+        panel.setEffect(effect)
+        tabs.selectTabViewItem(tabs.tabViewItems[0])
+        window.layoutIfNeeded()
+        guard let page = tabs.tabViewItems[0].view else {
+            throw MessageError("Missing Spotlight page for effect options")
+        }
+        let labels = Set(controls(in: page).compactMap { ($0 as? NSTextField)?.stringValue })
+        for label in expected where !labels.contains(label) {
+            throw MessageError("Effect \(effect) is missing option \(label); got \(labels.sorted())")
+        }
+        for label in unwanted where labels.contains(label) {
+            throw MessageError("Effect \(effect) still shows unrelated option \(label)")
+        }
+    }
     for scenario in 0..<3 {
         let connected = scenario != 0
         let custom = scenario == 2 ? 150 : 10
         panel.apply(settings: Settings(pointerSpeedPreset: scenario == 0 ? .default : scenario == 1 ? .full100 : .custom(custom),
                                        pointerSpeedCustom: custom))
+        panel.applyVoice(VoiceInputSettings(driverMode: scenario == 2 ? .bundled : .existing))
+        panel.setVoiceDevices([
+            AudioOutputDevice(id: 1, uid: "MiRemoteV2ch_UID", name: "MiRemoteV 2ch"),
+            AudioOutputDevice(id: 2, uid: "OrangeBeam2ch_UID", name: "OrangeBeam 2ch"),
+        ], selectedUID: scenario == 2 ? "OrangeBeam2ch_UID" : "MiRemoteV2ch_UID")
+        panel.setVoiceDriverStatus(
+            scenario == 2 ? "橙现驱动已安装并加载：OrangeBeam 2ch" : "现有驱动：MiRemoteV 2ch",
+            actionTitle: scenario == 2 ? "卸载驱动…" : nil,
+            actionEnabled: true
+        )
         panel.setStatus(color: connected ? .systemGreen : .systemOrange,
-                        text: connected ? "已连接 Logitech Spotlight · Bluetooth Low Energy" : "等待遥控器")
-        panel.setConnectButton(connected: connected)
+                        text: connected ? "已连接 Logitech Spotlight · Bluetooth Low Energy" : "等待 Spotlight",
+                        shortText: connected ? "蓝牙已连接" : "未找到")
+        panel.setXiaomiHeaderStatus(color: connected ? .systemGreen : .secondaryLabelColor,
+                                    text: connected ? "已连接 · 按键映射已启用" : "等待小米遥控器",
+                                    shortText: connected ? "已连接 · 映射启用" : "等待连接")
         panel.setEffect(.box)
-        panel.setMessage(connected ? String(repeating: "连接诊断：遥控器已就绪。", count: 18) : "")
-        let readback = ["连接遥控器后生效", "硬件读回：12.00x (0c00) · 退出恢复 24.00x (1800)",
+        panel.setMessage(connected ? String(repeating: "连接诊断：Spotlight 已就绪。", count: 18) : "")
+        let readback = ["连接 Spotlight 后生效", "硬件读回：12.00x (0c00) · 退出恢复 24.00x (1800)",
                         "硬件原值：24.00x (1800)"][scenario]
         panel.setPointerReadback(readback, actual: [nil, 0x0c00, 0x1800][scenario], original: connected ? 0x1800 : nil)
         panel.setElapsed(seconds: connected ? 359_999 : nil, running: connected)
         panel.setCountdown([Countdown.idle, .paused(seconds: 5999), .overtime(since: 0)][scenario], now: 36001)
-        let permissions = [[false, false, false], [true, false, true], [true, true, true]][scenario]
+        let permissions = [[false, false, false, false], [true, false, true, true], [true, true, true, true]][scenario]
         panel.setPermissions(permissions)
         panel.setUpdateStatus(connected ? String(repeating: "更新检查失败，请稍后重试。", count: 18) : "当前已是最新版本")
 
@@ -77,8 +114,8 @@ private func qaTabs() throws {
             guard requiredLabels[index].allSatisfy(labels.contains) else {
                 throw MessageError("Missing settings content on \(item.label)")
             }
-            if index == 1 {
-                let expectedReadback = ["连接遥控器后生效", "当前速度：50% · 断开后恢复 100%", "当前速度：100%（设备原值）"][scenario]
+            if index == 0 {
+                let expectedReadback = ["连接 Spotlight 后生效", "当前速度：50% · 断开后恢复 100%", "当前速度：100%（设备原值）"][scenario]
                 guard let segment = pageControls.compactMap({ $0 as? NSSegmentedControl }).first,
                       segment.selectedSegment == [3, 3, 4][scenario],
                       labels.contains("\(custom)%"),
@@ -86,17 +123,33 @@ private func qaTabs() throws {
                     throw MessageError("Pointer speed preset, custom percentage or readback mismatch")
                 }
             }
-            if index == 3 {
+            if index == 2 {
                 let visible = pageControls.compactMap { $0 as? NSButton }.filter { $0.title == "去设置" }.count
-                guard visible == permissions.filter({ !$0 }).count else {
-                    throw MessageError("Incorrect visible permission buttons")
+                let buttonTitles = Set(pageControls.compactMap { ($0 as? NSButton)?.title })
+                guard visible == permissions.filter({ !$0 }).count,
+                      buttonTitles.contains("启用 Spotlight"),
+                      buttonTitles.contains("启用小米遥控器") else {
+                    throw MessageError("Incorrect visible device or permission buttons")
                 }
             }
-            try inspect(pageControls, inside: tabs.contentRect.insetBy(dx: 6, dy: 6), in: tabs, context: item.label)
-            let header = root.arrangedSubviews.filter { $0 !== tabs }.flatMap { controls(in: $0) }
-            let connectTitle = connected ? "断开遥控器" : "连接遥控器"
-            guard header.contains(where: { ($0 as? NSButton)?.title == connectTitle && $0.window === window }) else {
-                throw MessageError("Connection control missing above \(item.label)")
+            let document = (page as? NSScrollView)?.documentView ?? page
+            let pageBounds = tabs.convert(document.bounds, from: document).insetBy(dx: 6, dy: 6)
+            try inspect(pageControls, inside: pageBounds, in: tabs, context: item.label)
+            let headerViews = root.arrangedSubviews.filter { $0 !== tabs }
+            let header = headerViews.flatMap { controls(in: $0) }
+            let headerLabels = header.compactMap { ($0 as? NSTextField)?.stringValue }
+            func allViews(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(allViews) }
+            let headerImages = headerViews.flatMap(allViews).compactMap { $0 as? NSImageView }
+            let expectedSpotlightShort = connected ? "蓝牙已连接" : "未找到"
+            let expectedXiaomiShort = connected ? "已连接 · 映射启用" : "等待连接"
+            guard headerLabels.contains("Spotlight"),
+                  headerLabels.contains("小米遥控器"),
+                  headerLabels.contains(expectedSpotlightShort),
+                  headerLabels.contains(expectedXiaomiShort),
+                  headerImages.count >= 2,
+                  headerImages.allSatisfy({ $0.image != nil }),
+                  !header.contains(where: { ($0 as? NSButton)?.title.contains("Spotlight") == true }) else {
+                throw MessageError("Compact device header missing above \(item.label): \(headerLabels)")
             }
             var headerBounds = content.bounds.insetBy(dx: 6, dy: 6)
             let tabTop = content.convert(tabs.bounds, from: tabs).maxY
@@ -109,7 +162,52 @@ private func qaTabs() throws {
             content.cacheDisplay(in: content.bounds, to: bitmap)
         }
     }
-    print("PASS four native settings pages: 12 AppKit renders, connection header, speed readback and permission states within bounds")
+
+    // System master switches add/remove device tabs; only 系统 remains when both are off.
+    panel.apply(settings: Settings(spotlightEnabled: false, xiaomiEnabled: false))
+    guard tabs.tabViewItems.map(\.label) == ["系统"],
+          (tabs.selectedTabViewItem?.identifier as? String) == "system",
+          let systemPage = tabs.selectedTabViewItem?.view else {
+        throw MessageError("Disabled devices should leave only the system tab")
+    }
+    let systemButtons = controls(in: systemPage).compactMap { $0 as? NSButton }
+    guard let spotlightSwitch = systemButtons.first(where: { $0.title == "启用 Spotlight" }),
+          let xiaomiSwitch = systemButtons.first(where: { $0.title == "启用小米遥控器" }),
+          spotlightSwitch.state == .off, xiaomiSwitch.state == .off else {
+        throw MessageError("System device master switches missing or not off")
+    }
+    xiaomiSwitch.performClick(nil)
+    guard tabs.tabViewItems.map(\.label) == ["小米遥控器", "系统"],
+          (tabs.selectedTabViewItem?.identifier as? String) == "system",
+          let xiaomiItem = tabs.tabViewItems.first(where: { $0.label == "小米遥控器" }),
+          let xiaomiPage = xiaomiItem.view else {
+        throw MessageError("Enabling Xiaomi should add its tab and keep System selected")
+    }
+    window.layoutIfNeeded()
+    let subordinate = controls(in: xiaomiPage).compactMap { $0 as? NSButton }
+    guard subordinate.first(where: { $0.title == "启用小米遥控器按键映射" })?.isEnabled == true,
+          subordinate.first(where: { $0.title == "启用语音输入" })?.isEnabled == true else {
+        throw MessageError("Xiaomi tab controls should be enabled after enabling the master switch")
+    }
+    spotlightSwitch.performClick(nil)
+    guard tabs.tabViewItems.map(\.label) == ["Spotlight", "小米遥控器", "系统"],
+          (tabs.selectedTabViewItem?.identifier as? String) == "system" else {
+        throw MessageError("Enabling both devices should show all three tabs")
+    }
+    // Removing the currently selected device tab falls back to 系统.
+    tabs.selectTabViewItem(xiaomiItem)
+    panel.apply(settings: Settings(spotlightEnabled: true, xiaomiEnabled: false))
+    guard tabs.tabViewItems.map(\.label) == ["Spotlight", "系统"],
+          (tabs.selectedTabViewItem?.identifier as? String) == "system" else {
+        throw MessageError("Removing the selected Xiaomi tab should fall back to System")
+    }
+    tabs.selectTabViewItem(tabs.tabViewItems[0])
+    panel.apply(settings: Settings(spotlightEnabled: false, xiaomiEnabled: false))
+    guard tabs.tabViewItems.map(\.label) == ["系统"],
+          (tabs.selectedTabViewItem?.identifier as? String) == "system" else {
+        throw MessageError("Removing the selected Spotlight tab should fall back to System")
+    }
+    print("PASS three native settings pages: 9 AppKit renders, connection header, speed readback and permission states within bounds")
 }
 
 private func qaApplicationEdges() throws {
@@ -157,6 +255,15 @@ private func qaCountdown(directory: URL) throws {
     panel.setContentSize(panel.contentMinSize)
     countdown.open(minutes: 5, seconds: 150)
     guard countdown.input.stringValue == "02:30", let surface = panel.contentView else { throw MessageError("Clock duration not restored") }
+    func allViews(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(allViews) }
+    if let popup = allViews(surface).compactMap({ $0 as? NSPopUpButton }).first {
+        let rect = surface.convert(popup.bounds, from: popup)
+        guard surface.bounds.contains(rect) else {
+            throw MessageError("Presentation screen selector is outside the setup panel: \(rect) vs \(surface.bounds)")
+        }
+    } else {
+        throw MessageError("Presentation screen selector is missing")
+    }
     func inspectClock() throws {
         panel.layoutIfNeeded()
         guard let footer = surface.subviews.first(where: { $0 is NSStackView }),
@@ -237,8 +344,29 @@ private func qaCountdown(directory: URL) throws {
     let moved = panel.frame
     countdown.render(.running(seconds: 11))
     let runningFrame = panel.frame
-    guard moved != setupFrame, runningFrame == moved else {
-        throw MessageError("Countdown moved back when starting")
+    guard moved != setupFrame,
+          runningFrame != moved,
+          runningFrame.width <= 400,
+          runningFrame.height <= 180,
+          panel.styleMask.contains(.fullSizeContentView),
+          panel.titleVisibility == .hidden else {
+        throw MessageError("Countdown did not collapse into a compact HUD: \(runningFrame) vs \(moved)")
+    }
+    countdown.updateTools(inside: true)
+    panel.layoutIfNeeded()
+    if let surface = panel.contentView {
+        func subviews(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(subviews) }
+        let buttons = subviews(surface).compactMap { $0 as? NSButton }.filter { !$0.isHidden }
+        let toolButtons = buttons.filter { ["暂停", "继续", "重开", "−1 分钟", "+1 分钟", "结束计时"].contains($0.title) }
+        guard toolButtons.count >= 4 else {
+            throw MessageError("Compact HUD hover tools are missing: \(buttons.map(\.title))")
+        }
+        for button in toolButtons {
+            let rect = surface.convert(button.bounds, from: button)
+            guard surface.bounds.contains(rect), !rect.intersects(countdown.time.frame) else {
+                throw MessageError("Compact HUD tool \(button.title) overlaps or leaves bounds: \(rect) vs \(countdown.time.frame)")
+            }
+        }
     }
     if countdown.time.stringValue != "00:11" || (countdown.time.textColor == .systemRed) {
         throw MessageError("Countdown at 11 s is not white 00:11")
@@ -269,6 +397,131 @@ private func qaCountdown(directory: URL) throws {
     )
 }
 
+private func qaCountdownScreens() throws {
+    let primaryID: UInt32 = 100
+    let projectorID: UInt32 = 200
+    let sideID: UInt32 = 300
+    let primary = CountdownScreenSpec(id: primaryID, name: "MacBook", frame: NSRect(x: 0, y: 0, width: 1440, height: 900), isPrimary: true)
+    let projector = CountdownScreenSpec(id: projectorID, name: "Projector", frame: NSRect(x: 1440, y: 0, width: 1920, height: 1080), isPrimary: false)
+    let side = CountdownScreenSpec(id: sideID, name: "Side", frame: NSRect(x: -1280, y: 0, width: 1280, height: 720), isPrimary: false)
+
+    let single = CountdownScreenLayout.presentationScreenID(specs: [primary], preferredID: nil)
+    let singlePresenter = CountdownScreenLayout.presenterScreenID(specs: [primary], presentationID: single)
+    guard single == nil, singlePresenter == primaryID,
+          CountdownScreenLayout.auxiliaryScreenIDs(specs: [primary], presentationID: single, presenterID: singlePresenter).isEmpty else {
+        throw MessageError("Single-screen countdown roles are wrong")
+    }
+
+    let twoSpecs = [primary, projector]
+    let autoPresentation = CountdownScreenLayout.presentationScreenID(specs: twoSpecs, preferredID: nil)
+    let autoPresenter = CountdownScreenLayout.presenterScreenID(specs: twoSpecs, presentationID: autoPresentation)
+    guard autoPresentation == projectorID, autoPresenter == primaryID,
+          CountdownScreenLayout.auxiliaryScreenIDs(specs: twoSpecs, presentationID: autoPresentation, presenterID: autoPresenter).isEmpty else {
+        throw MessageError("Two-screen auto countdown roles are wrong")
+    }
+    let manualPresentation = CountdownScreenLayout.presentationScreenID(specs: twoSpecs, preferredID: primaryID)
+    let manualPresenter = CountdownScreenLayout.presenterScreenID(specs: twoSpecs, presentationID: manualPresentation)
+    guard manualPresentation == primaryID, manualPresenter == projectorID else {
+        throw MessageError("Manual primary presentation role did not swap the presenter screen")
+    }
+    let fallback = CountdownScreenLayout.presentationScreenID(specs: twoSpecs, preferredID: 9999)
+    guard fallback == projectorID else {
+        throw MessageError("Disconnected presentation screen did not fall back")
+    }
+
+    let threeSpecs = [primary, projector, side]
+    let threePresentation = CountdownScreenLayout.presentationScreenID(specs: threeSpecs, preferredID: nil)
+    let threePresenter = CountdownScreenLayout.presenterScreenID(specs: threeSpecs, presentationID: threePresentation)
+    guard threePresentation == projectorID, threePresenter == primaryID,
+          CountdownScreenLayout.auxiliaryScreenIDs(specs: threeSpecs, presentationID: threePresentation, presenterID: threePresenter) == [sideID] else {
+        throw MessageError("Three-screen countdown roles are wrong")
+    }
+
+    // Exercise the real window creation/update path with synthetic screen specs.
+    let overlay = CountdownOverlay(rememberFrame: false)
+    defer { overlay.retire() }
+    overlay.open(minutes: 5)
+    let realPrimaryID = (NSScreen.screens.first?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value ?? primaryID
+    let realPrimaryFrame = NSScreen.screens.first?.frame ?? primary.frame
+    let realSpecs = [
+        CountdownScreenSpec(id: realPrimaryID, name: "Primary", frame: realPrimaryFrame, isPrimary: true),
+        CountdownScreenSpec(id: realPrimaryID &+ 1, name: "Projector", frame: NSRect(x: realPrimaryFrame.maxX, y: realPrimaryFrame.minY, width: 1920, height: 1080), isPrimary: false),
+        CountdownScreenSpec(id: realPrimaryID &+ 2, name: "Side", frame: NSRect(x: realPrimaryFrame.minX - 1280, y: realPrimaryFrame.minY, width: 1280, height: 720), isPrimary: false),
+    ]
+    overlay.applyScreenLayout(realSpecs)
+    guard let audience = overlay.audienceWindow,
+          audience.isVisible,
+          audience.frame == realSpecs[1].frame,
+          audience.ignoresMouseEvents,
+          !audience.canBecomeKey,
+          audience.level.rawValue > Int(CGWindowLevelForKey(.screenSaverWindow)),
+          audience.collectionBehavior.contains(.fullScreenAuxiliary),
+          overlay.auxiliaryWindowCount == 1,
+          let audienceView = audience.contentView as? CountdownAudienceView,
+          audienceView.timeLabel.stringValue == "05:00" else {
+        throw MessageError("Audience/auxiliary countdown windows were not created correctly")
+    }
+    audienceView.layoutSubtreeIfNeeded()
+    guard audienceView.timeLabel.frame.width > 0,
+          audienceView.bounds.contains(audienceView.timeLabel.frame),
+          audienceView.bounds.contains(audienceView.titleLabel.frame) else {
+        throw MessageError("Audience countdown text layout is invalid")
+    }
+    if let bitmap = audienceView.bitmapImageRepForCachingDisplay(in: audienceView.bounds) {
+        audienceView.cacheDisplay(in: audienceView.bounds, to: bitmap)
+        guard let corner = bitmap.colorAt(x: 4, y: 4),
+              corner.alphaComponent > 0.1,
+              corner.alphaComponent < 0.99 else {
+            throw MessageError("Audience countdown background is not semi-transparent")
+        }
+    } else {
+        throw MessageError("Cannot render audience countdown background")
+    }
+
+    overlay.render(.running(seconds: 65))
+    guard audienceView.timeLabel.stringValue == "01:05",
+          !(audienceView.timeLabel.textColor == .systemRed),
+          overlay.panel.frame.width <= 400,
+          overlay.panel.frame.height <= 180 else {
+        throw MessageError("Audience countdown did not update with the running clock")
+    }
+    overlay.render(.running(seconds: 5))
+    guard audienceView.timeLabel.stringValue == "00:05",
+          audienceView.timeLabel.textColor == .systemRed else {
+        throw MessageError("Audience countdown did not turn red at five seconds")
+    }
+    overlay.render(.up)
+    guard audienceView.timeLabel.stringValue == "时间到" else {
+        throw MessageError("Audience countdown did not show time up")
+    }
+    overlay.hide()
+    guard !audience.isVisible else {
+        throw MessageError("Audience countdown stayed visible after hide")
+    }
+
+    let actualSpecs = NSScreen.screens.enumerated().map { index, screen in
+        CountdownScreenSpec(
+            id: screenDisplayID(screen),
+            name: screen.localizedName,
+            frame: screen.frame,
+            isPrimary: index == 0
+        )
+    }
+    if actualSpecs.count > 1 {
+        let actual = CountdownOverlay(rememberFrame: false)
+        defer { actual.retire() }
+        actual.open(minutes: 1)
+        actual.applyScreenLayout(actualSpecs)
+        guard let actualAudience = actual.audienceWindow,
+              actualAudience.frame == actualSpecs[1].frame,
+              actual.auxiliaryWindowCount == max(0, actualSpecs.count - 2) else {
+            throw MessageError("Actual multi-display countdown windows do not match screen roles")
+        }
+        actual.hide()
+    }
+    print("PASS countdown screens: single/two/three-screen roles, fullscreen audience and compact presenter HUD")
+}
+
 
 func runRenderQATests(directory: URL) throws {
     guard Thread.isMainThread else {
@@ -285,5 +538,6 @@ func runRenderQATests(directory: URL) throws {
     try qaMenuBar()
     try qaTabs()
     try qaCountdown(directory: directory)
+    try qaCountdownScreens()
     NSGraphicsContext.current = nil
 }

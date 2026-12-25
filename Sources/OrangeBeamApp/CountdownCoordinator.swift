@@ -151,7 +151,7 @@ final class CountdownCoordinator {
             environment?.setCountdownMessage(
                 vibrated
                     ? "课堂倒计时：时间到（已振动）。"
-                    : "课堂倒计时：时间到（遥控器未连接，未振动）。"
+                    : "课堂倒计时：时间到（Spotlight 未连接，未振动）。"
             )
         case .closed:
             break

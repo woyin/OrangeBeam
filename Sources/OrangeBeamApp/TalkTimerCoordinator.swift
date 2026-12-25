@@ -55,7 +55,7 @@ final class TalkTimerCoordinator {
             let list = timers.compactMap { $0.map { "\($0) 分钟" } }
             environment.setTalkTimerMessage("计时开始：\(list.joined(separator: "、")) 时振动提醒。")
             if !environment.talkTimerRemoteConnected {
-                environment.setTalkTimerMessage("计时开始，但遥控器未连接：到点只能在屏幕上提示。")
+                environment.setTalkTimerMessage("计时开始，但 Spotlight 未连接：到点只能在屏幕上提示。")
             }
         }
         updateDisplay()
@@ -82,7 +82,7 @@ final class TalkTimerCoordinator {
             }
             environment.setTalkTimerMessage(
                 "第 \(slot + 1) 个定时到：\(minutes) 分钟"
-                    + (vibrated ? "，已振动。" : "（遥控器未连接，未振动）。")
+                    + (vibrated ? "，已振动。" : "（Spotlight 未连接，未振动）。")
             )
         }
     }

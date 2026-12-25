@@ -87,7 +87,7 @@ func qaTalkTimerCoordinator() throws {
     coordinator.toggle()
     try require(environment.saved.last == [2, nil, nil], "new panel timers were not saved")
     try require(environment.messages.contains("计时开始：2 分钟 时振动提醒。") &&
-                environment.messages.last == "计时开始，但遥控器未连接：到点只能在屏幕上提示。",
+                environment.messages.last == "计时开始，但 Spotlight 未连接：到点只能在屏幕上提示。",
                 "disconnected start warning mismatch")
 
     environment.talkTimerReminderMode = .onVibrationFailure
@@ -96,7 +96,7 @@ func qaTalkTimerCoordinator() throws {
     coordinator.update()
     try require(environment.vibrations.count == 2 && environment.toasts.count == 2,
                 "failed vibration did not trigger the configured toast")
-    try require(environment.messages.last == "第 1 个定时到：2 分钟（遥控器未连接，未振动）。",
+    try require(environment.messages.last == "第 1 个定时到：2 分钟（Spotlight 未连接，未振动）。",
                 "failed vibration message mismatch")
 
     print("PASS talk timer coordinator: panel authority, start/stop, deadlines, reminders and display")

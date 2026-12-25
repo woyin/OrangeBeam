@@ -32,16 +32,25 @@ func qaRemoteStatusPresenter() throws {
     let stopping = RemoteStatusPresenter.line(status: .waiting, battery: nil, stoppingRemote: true, autoReconnect: true)
     let retrying = RemoteStatusPresenter.line(status: .waiting, battery: nil, stoppingRemote: false, autoReconnect: true)
     let disconnected = RemoteStatusPresenter.line(status: .waiting, battery: nil, stoppingRemote: false, autoReconnect: false)
-    try require(connecting.1 == "正在连接遥控器…" && connecting.0.isEqual(NSColor.systemOrange), "connecting line mismatch")
-    try require(reconnecting.1 == "遥控器连接中断，正在自动重连…", "reconnecting line mismatch")
-    try require(stopping.1 == "正在断开遥控器…", "stopping line mismatch")
-    try require(retrying.1 == "未找到遥控器，自动重试中", "retrying line mismatch")
-    try require(disconnected.1 == "已断开遥控器" && disconnected.0.isEqual(NSColor.secondaryLabelColor),
+    try require(connecting.1 == "正在连接 Spotlight…" && connecting.0.isEqual(NSColor.systemOrange), "connecting line mismatch")
+    try require(reconnecting.1 == "Spotlight 连接中断，正在自动重连…", "reconnecting line mismatch")
+    try require(stopping.1 == "正在断开 Spotlight…", "stopping line mismatch")
+    try require(retrying.1 == "未找到 Spotlight，自动重试中", "retrying line mismatch")
+    try require(disconnected.1 == "已断开 Spotlight" && disconnected.0.isEqual(NSColor.secondaryLabelColor),
                 "disconnected line mismatch")
+    try require(RemoteStatusPresenter.shortLine(status: connected, battery: nil, stoppingRemote: false, autoReconnect: true) == "蓝牙已连接", "short connected mismatch")
+    try require(RemoteStatusPresenter.shortLine(status: connected, battery: (level: 42, status: 0), stoppingRemote: false, autoReconnect: true) == "蓝牙已连接 · 42%", "short battery mismatch")
+    try require(RemoteStatusPresenter.shortLine(status: .connecting, battery: nil, stoppingRemote: false, autoReconnect: true) == "连接中…", "short connecting mismatch")
+    try require(RemoteStatusPresenter.shortLine(status: .reconnecting, battery: nil, stoppingRemote: false, autoReconnect: true) == "重连中…", "short reconnecting mismatch")
+    try require(RemoteStatusPresenter.shortLine(status: .waiting, battery: nil, stoppingRemote: false, autoReconnect: true) == "未找到", "short waiting mismatch")
+    try require(RemoteStatusPresenter.shortLine(status: .waiting, battery: nil, stoppingRemote: false, autoReconnect: false) == "已断开", "short disconnected mismatch")
+    try require(RemoteStatusPresenter.line(status: connected, battery: (level: 42, status: 0), stoppingRemote: false, autoReconnect: true, enabled: false) == (.secondaryLabelColor, "Spotlight 功能已停用"), "disabled line mismatch")
+    try require(RemoteStatusPresenter.shortLine(status: connected, battery: nil, stoppingRemote: false, autoReconnect: true, enabled: false) == "已停用", "disabled short mismatch")
+    try require(RemoteStatusPresenter.pointerReadback(status: connected, available: true, note: nil, original: 0x1400, actual: 0x1400, enabled: false) == "Spotlight 功能已停用", "disabled readback mismatch")
 
     try require(RemoteStatusPresenter.pointerReadback(
         status: .waiting, available: true, note: nil, original: 0x1400, actual: 0x0a00
-    ) == "连接遥控器后生效", "disconnected readback mismatch")
+    ) == "连接 Spotlight 后生效", "disconnected readback mismatch")
     try require(RemoteStatusPresenter.pointerReadback(
         status: connected, available: false, note: nil, original: nil, actual: nil
     ) == "不可用：设备未提供指针速度调节", "unavailable readback mismatch")

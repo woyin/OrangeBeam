@@ -173,7 +173,7 @@ func runRemoteSessionCoordinatorTests() {
         check(!coordinator.isStopping)
         checkEqual(session.stopCount, 1)
         checkEqual(coordinator.status, .waiting)
-        check(environment.messages.contains("遥控器已断开，设备清理完成。"))
+        check(environment.messages.contains("Spotlight 已断开，设备清理完成。"))
         clock.now = clock.now.addingTimeInterval(100)
         coordinator.maybeReconnect()
         checkEqual(factory.sessions.count, 1)
@@ -210,6 +210,41 @@ func runRemoteSessionCoordinatorTests() {
         checkEqual(factory.sessions.count, 1)
     }
 
+    runTest("spotlight master switch stops retry and reconnects on enable") {
+        let (coordinator, factory, environment, clock) = makeRemoteCoordinator()
+        coordinator.start()
+        let session = factory.sessions[0]
+        coordinator.setEnabled(false)
+        check(!coordinator.isEnabled)
+        check(!coordinator.autoReconnect)
+        checkEqual(session.stopCount, 1)
+        checkEqual(coordinator.status, .waiting)
+        check(environment.messages.isEmpty)
+        clock.now = clock.now.addingTimeInterval(100)
+        coordinator.maybeReconnect()
+        checkEqual(factory.sessions.count, 1)
+        coordinator.setEnabled(true)
+        check(coordinator.isEnabled)
+        check(coordinator.autoReconnect)
+        checkEqual(factory.sessions.count, 2)
+        checkEqual(coordinator.status, .connecting)
+    }
+
+    runTest("missing Spotlight retries silently without a message") {
+        let (coordinator, factory, environment, clock) = makeRemoteCoordinator()
+        factory.error = RemoteWorkerError.deviceNotFound
+        coordinator.start()
+        checkEqual(coordinator.status, .waiting)
+        check(environment.messages.isEmpty)
+        clock.now = clock.now.addingTimeInterval(2.9)
+        coordinator.maybeReconnect()
+        checkEqual(factory.sessions.count, 0)
+        factory.error = nil
+        clock.now = clock.now.addingTimeInterval(0.1)
+        coordinator.maybeReconnect()
+        checkEqual(factory.sessions.count, 1)
+    }
+
     runTest("cleanup timeout defers reconnect until the worker finishes") {
         let entry = UnrestoredEntry(cid: TOP_HOLD, reporting: Reporting(flags: 0, mappedTo: TOP_HOLD))
         let (coordinator, factory, environment, clock) = makeRemoteCoordinator()
@@ -219,7 +254,7 @@ func runRemoteSessionCoordinatorTests() {
         coordinator.stop()
         check(coordinator.cleanupTimedOut)
         check(!coordinator.shouldDelayTermination)
-        checkEqual(environment.messages.last, "遥控器清理超时，暂缓重连。按键恢复记录已保留。")
+        checkEqual(environment.messages.last, "Spotlight 清理超时，暂缓重连。按键恢复记录已保留。")
         clock.now = clock.now.addingTimeInterval(100)
         coordinator.maybeReconnect()
         checkEqual(factory.sessions.count, 1)

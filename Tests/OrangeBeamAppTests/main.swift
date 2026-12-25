@@ -7,6 +7,10 @@ runTest("render fixtures, tabs, countdown and coordinator QA") {
 }
 try? FileManager.default.removeItem(at: renderDirectory)
 runArchitectureTests()
+runKeyboardInjectorTests()
+runVirtualAudioOutputTests()
+runAudioDriverInstallerTests()
+runXiaomiIntegrationTests()
 
 print("OrangeBeamAppTests: \(passedTests) passed, \(failedTests) failed (\(passedAssertions) assertions)")
 exit(failedTests == 0 ? 0 : 1)

@@ -268,6 +268,11 @@ runTest("instance_lock_and_signals") {
 runRegressionTests()
 runSpeedRecoveryTests()
 runClockTests()
+runXiaomiRemoteModelTests()
+runATVVProtocolTests()
+runVoiceInputModelTests()
+runHIDMappingModelTests()
+runButtonGestureEngineTests()
 
 print("OrangeBeamCoreTests: \(passedTests) passed, \(failedTests) failed (\(passedAssertions) assertions)")
 exit(failedTests == 0 ? 0 : 1)

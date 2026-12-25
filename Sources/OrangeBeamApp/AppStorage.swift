@@ -25,6 +25,18 @@ enum AppStorage {
         supportDir("Orange Beam")?.appendingPathComponent("diverted-controls.txt")
     }
 
+    static var xiaomiSettingsURL: URL? {
+        supportDir("Orange Beam")?.appendingPathComponent("xiaomi-remote.json")
+    }
+
+    static var voiceSettingsURL: URL? {
+        supportDir("Orange Beam")?.appendingPathComponent("voice-input.json")
+    }
+
+    static var xiaomiHIDRecoveryURL: URL? {
+        supportDir("Orange Beam")?.appendingPathComponent("xiaomi-hid-recovery.json")
+    }
+
     /// Carry settings and leftover records over from the former product name.
     static func migrateSupportDir() {
         guard let old = supportDir("Spotlight RS"),
@@ -50,6 +62,36 @@ enum AppStorage {
         guard let url = settingsURL else { throw MessageError("找不到应用支持目录") }
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try settings.serialize().write(to: url, atomically: true, encoding: .utf8)
+    }
+
+    static func loadXiaomiSettings() -> XiaomiRemoteSettings {
+        guard let url = xiaomiSettingsURL,
+              let data = try? Data(contentsOf: url)
+        else { return .defaultSettings }
+        let parsed = XiaomiRemoteSettings.parse(data)
+        if let raw = try? JSONDecoder().decode(XiaomiRemoteSettings.self, from: data), raw != parsed {
+            try? saveXiaomiSettings(parsed)
+        }
+        return parsed
+    }
+
+    static func saveXiaomiSettings(_ settings: XiaomiRemoteSettings) throws {
+        guard let url = xiaomiSettingsURL else { throw MessageError("找不到小米遥控器设置目录") }
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try settings.jsonData().write(to: url, options: .atomic)
+    }
+
+    static func loadVoiceSettings() -> VoiceInputSettings {
+        guard let url = voiceSettingsURL,
+              let data = try? Data(contentsOf: url)
+        else { return .defaultSettings }
+        return VoiceInputSettings.parse(data)
+    }
+
+    static func saveVoiceSettings(_ settings: VoiceInputSettings) throws {
+        guard let url = voiceSettingsURL else { throw MessageError("找不到语音输入设置目录") }
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try settings.jsonData().write(to: url, options: .atomic)
     }
 
     static func loadUnrestored() -> Unrestored {

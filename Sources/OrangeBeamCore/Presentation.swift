@@ -93,6 +93,8 @@ public struct Presentation {
     public var radius: Double
     public var shade: Double
     public var zoom: Double
+    public var laserSize: Double
+    public var boxBorder: Double
     /// Full black screen on every display, independent of pointer effects.
     public var blackout: Bool
 
@@ -111,12 +113,16 @@ public struct Presentation {
         radius: Double = DEFAULT_RADIUS,
         shade: Double = 0.60,
         zoom: Double = 2.0,
+        laserSize: Double = DEFAULT_LASER_SIZE,
+        boxBorder: Double = DEFAULT_BOX_BORDER,
         blackout: Bool = false
     ) {
         self.effect = effect
         self.radius = radius
         self.shade = shade
         self.zoom = zoom
+        self.laserSize = clampLaserSize(laserSize)
+        self.boxBorder = clampBoxBorder(boxBorder)
         self.blackout = blackout
         self.manual = false
         self.previewUntil = nil

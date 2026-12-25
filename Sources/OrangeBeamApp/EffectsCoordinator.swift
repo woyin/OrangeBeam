@@ -21,7 +21,9 @@ struct EffectsDependencies {
 
     init(
         ensureScreenCapture: @escaping () -> Bool = ensureScreenCapturePermission,
-        ensurePostAccess: @escaping () -> Bool = { CGPreflightPostEventAccess() || CGRequestPostEventAccess() },
+        ensurePostAccess: @escaping () -> Bool = {
+            KeyboardInjector.hasAccessibilityPermission() || KeyboardInjector.requestAccessibilityPermission()
+        },
         frontmostApplication: @escaping () -> (pid: Int32, bundle: String)? = {
             guard let app = NSWorkspace.shared.frontmostApplication else { return nil }
             return (app.processIdentifier, app.bundleIdentifier ?? "")

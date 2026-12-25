@@ -81,6 +81,9 @@ final class RemoteSessionCoordinator {
     private(set) var autoReconnect = true
     private(set) var isStopping = false
     private(set) var cleanupTimedOut = false
+    /// Master switch from the System page. Off stops retrying and releases
+    /// every HID control instead of merely hiding the UI.
+    private(set) var isEnabled = true
 
     init(unrestored: Unrestored = [], dependencies: RemoteSessionDependencies = .init()) {
         self.unrestored = unrestored
@@ -89,12 +92,18 @@ final class RemoteSessionCoordinator {
 
     var hasSession: Bool { session != nil }
 
+    var isConnected: Bool {
+        if case .connected = status { return true }
+        return false
+    }
+
     var shouldDelayTermination: Bool {
         !cleanupTimedOut && (isStopping || session != nil)
     }
 
     func start() {
-        guard let environment,
+        guard isEnabled,
+              let environment,
               session == nil,
               !environment.remoteIsClosing,
               !isStopping else { return }
@@ -118,6 +127,9 @@ final class RemoteSessionCoordinator {
             if case .reconnecting = status {} else {
                 setStatus(.waiting)
             }
+            if let workerError = error as? RemoteWorkerError, workerError == .deviceNotFound {
+                return
+            }
             environment.remoteSetMessage(errorMessage(error))
         }
     }
@@ -125,7 +137,8 @@ final class RemoteSessionCoordinator {
     /// Connect at launch and after a disconnect, sleep or failed start.
     /// Pairing itself is left to macOS; quitting the app releases the remote.
     func maybeReconnect() {
-        guard let environment,
+        guard isEnabled,
+              let environment,
               autoReconnect,
               !environment.remoteIsClosing,
               !environment.remoteIsDemo,
@@ -134,8 +147,30 @@ final class RemoteSessionCoordinator {
         start()
     }
 
+    /// Turns the Spotlight feature on or off at the service level.
+    func setEnabled(_ enabled: Bool) {
+        guard isEnabled != enabled else { return }
+        isEnabled = enabled
+        autoReconnect = enabled
+        if enabled {
+            retryAt = .distantPast
+            if !isStopping { start() }
+            environment?.remoteRefreshMenu()
+            environment?.remoteRefreshPanel()
+        } else {
+            epoch &+= 1
+            retryAt = .distantPast
+            if session != nil {
+                stop()
+            } else {
+                environment?.remoteDidBeginDisconnect()
+                setStatus(.waiting)
+            }
+        }
+    }
+
     func toggleConnection() {
-        guard let environment, !environment.remoteIsClosing, !isStopping else { return }
+        guard isEnabled, let environment, !environment.remoteIsClosing, !isStopping else { return }
         if session != nil {
             // A manual disconnect must stick: without this the retry timer
             // would reconnect on the next frame.
@@ -154,7 +189,9 @@ final class RemoteSessionCoordinator {
         session = nil
         environment.remoteDidBeginDisconnect()
         setStatus(.waiting)
-        environment.remoteSetMessage("正在断开遥控器并恢复设备设置…")
+        if isEnabled {
+            environment.remoteSetMessage("正在断开 Spotlight 并恢复设备设置…")
+        }
         dependencies.cleanupDispatch { [weak self] in
             let outcome = worker.stop()
             guard let self else { return }
@@ -162,7 +199,7 @@ final class RemoteSessionCoordinator {
                 guard let self, let environment = self.environment else { return }
                 if outcome.timedOut {
                     self.cleanupTimedOut = true
-                    environment.remoteSetMessage("遥控器清理超时，暂缓重连。按键恢复记录已保留。")
+                    environment.remoteSetMessage("Spotlight 清理超时，暂缓重连。按键恢复记录已保留。")
                     if environment.remoteIsClosing {
                         environment.remoteReplyToTermination()
                     }
@@ -199,11 +236,11 @@ final class RemoteSessionCoordinator {
         cleanupTimedOut = false
         if let error = outcome.error {
             logStandardError("REMOTE STOP ERROR: \(error)")
-            environment.remoteSetMessage("遥控器断开，设备恢复情况请核对。\(error)")
+            environment.remoteSetMessage("Spotlight 断开，设备恢复情况请核对。\(error)")
         } else if !unrestored.isEmpty {
             environment.remoteSetMessage("部分按键尚未恢复，已保留恢复记录。")
-        } else if !autoReconnect {
-            environment.remoteSetMessage("遥控器已断开，设备清理完成。")
+        } else if !autoReconnect && isEnabled {
+            environment.remoteSetMessage("Spotlight 已断开，设备清理完成。")
         }
         if environment.remoteIsClosing {
             environment.remoteReplyToTermination()
