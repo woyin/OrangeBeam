@@ -3,7 +3,141 @@ import Foundation
 @testable import OrangeBeamAppKit
 import OrangeBeamCore
 
+private final class MemoryHID {
+    var table: [HIDUsageMapping]
+    var writes = 0
+    var reject = Set<Int>()
+    var failAfterWrite = Set<Int>()
+    var unreadable = false
+    var beforeWrite: (() -> Void)?
+
+    init(_ table: [HIDUsageMapping]) { self.table = table }
+
+    func service(_ key: String) -> XiaomiHIDMappingManager.Service {
+        .init(key: key, read: { self.unreadable ? nil : self.table }, write: { mappings in
+            self.beforeWrite?()
+            self.writes += 1
+            if self.reject.contains(self.writes) { return false }
+            self.table = mappings
+            return !self.failAfterWrite.contains(self.writes)
+        })
+    }
+}
+
 func runXiaomiIntegrationTests() {
+    let voice = HIDUsageMapping(source: XiaomiHIDMappingPolicy.voiceSource, destination: 123)
+    let power = HIDUsageMapping(source: XiaomiHIDMappingPolicy.powerSource, destination: 456)
+    func apply(_ manager: XiaomiHIDMappingManager, custom: Bool = false) -> Bool {
+        manager.apply(customMappingEnabled: custom, voiceMappingEnabled: !custom,
+                      voiceKeyMode: .function, functionTapEnabled: false)
+    }
+    func recoveryURL() -> URL {
+        FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    }
+    func record(_ url: URL) throws -> XiaomiHIDRecoveryRecord {
+        try JSONDecoder().decode(XiaomiHIDRecoveryRecord.self, from: Data(contentsOf: url))
+    }
+
+    runTest("HID reapply rollback keeps original until exit") {
+        let url = recoveryURL()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let device = MemoryHID([voice])
+        let manager = XiaomiHIDMappingManager(recoveryURL: url, services: { [device.service("a")] })
+        check(apply(manager))
+        let takeover = device.table
+        checkEqual(takeover, [HIDUsageMapping(source: voice.source, destination: XiaomiHIDMappingPolicy.fnDestination)])
+        device.failAfterWrite = [2]
+        device.beforeWrite = {
+            let saved = try? record(url)
+            checkEqual(Set(saved?.ownedSources ?? []), XiaomiHIDMappingPolicy.ownedSources(customMappingEnabled: true, voiceMappingEnabled: true))
+            checkEqual(saved?.originalsByRegistryID["a"], [voice])
+        }
+        check(!apply(manager, custom: true))
+        device.beforeWrite = nil
+        checkEqual(device.table, takeover)
+        checkEqual((try? record(url))?.ownedSources, [voice.source])
+        manager.restore()
+        checkEqual(device.table, [voice])
+        check(!FileManager.default.fileExists(atPath: url.path))
+    }
+
+    runTest("HID partial rollback, offline service and recovery across app launches") {
+        let url = recoveryURL()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let a = MemoryHID([voice, power]), b = MemoryHID([power])
+        var online = [a.service("a"), b.service("b")]
+        func launch() -> XiaomiHIDMappingManager {
+            XiaomiHIDMappingManager(recoveryURL: url, services: { online })
+        }
+        let manager = launch()
+        check(apply(manager))
+        a.reject = [3]
+        b.failAfterWrite = [2]
+        check(!apply(manager, custom: true))
+        checkEqual(a.writes, 3)
+        checkEqual(b.writes, 3)
+        b.table[0] = HIDUsageMapping(source: power.source, destination: 789)
+        let edited = b.table[0]
+        online = [a.service("a")]
+        check(apply(launch(), custom: true))
+        checkEqual(try record(url).originalsByRegistryID["a"], [power])
+        launch().restore()
+        checkEqual(Set(a.table.map(\.destination)), [voice.destination, power.destination])
+        checkEqual(try record(url).originalsByRegistryID, ["b": []])
+        online = [b.service("b")]
+        b.unreadable = true
+        launch().recoverLeftovers()
+        checkEqual(b.writes, 3)
+        b.unreadable = false
+        launch().recoverLeftovers()
+        checkEqual(b.table, [edited])
+        check(!FileManager.default.fileExists(atPath: url.path))
+    }
+
+    runTest("HID recovery retries only failed services and discards prior boot records") {
+        let url = recoveryURL()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let a = MemoryHID([voice]), b = MemoryHID([])
+        let manager = XiaomiHIDMappingManager(recoveryURL: url, services: { [a.service("a"), b.service("b")] })
+        check(apply(manager))
+        b.reject = [2]
+        manager.restore()
+        checkEqual(a.table, [voice])
+        checkEqual(try record(url).originalsByRegistryID, ["b": []])
+        manager.recoverLeftovers()
+        checkEqual(a.writes, 2)
+        checkEqual(b.table, [])
+        let stale = XiaomiHIDRecoveryRecord(bootSession: "prior-boot", originalsByRegistryID: ["b": [voice]])
+        try JSONEncoder().encode(stale).write(to: url)
+        manager.restore()
+        checkEqual(b.writes, 3)
+        check(!FileManager.default.fileExists(atPath: url.path))
+    }
+
+    runTest("HID malformed rows invalidate the entire snapshot") {
+        checkEqual(XiaomiHIDMappingManager.decodeMappings([voice.property]), [voice])
+        checkEqual(XiaomiHIDMappingManager.decodeMappings([voice.property, [:]]), nil)
+        checkEqual(XiaomiHIDMappingManager.decodeMappings("invalid"), nil)
+    }
+
+    runTest("HID invalid recovery or unreadable snapshot prevents writes") {
+        let url = recoveryURL()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let device = MemoryHID([voice])
+        let services = { [device.service("a")] }
+        check(!apply(XiaomiHIDMappingManager(recoveryURL: nil, services: services)))
+        let manager = XiaomiHIDMappingManager(recoveryURL: url, services: services)
+        device.unreadable = true
+        check(!apply(manager))
+        device.unreadable = false
+        let invalid = Data("{".utf8)
+        try invalid.write(to: url)
+        check(!apply(manager))
+        manager.restore()
+        manager.recoverLeftovers()
+        checkEqual(try Data(contentsOf: url), invalid)
+        checkEqual(device.writes, 0)
+    }
     runTest("xiaomi settings persistence roundtrip") {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("orangebeam-xiaomi-qa-\(UUID().uuidString)")

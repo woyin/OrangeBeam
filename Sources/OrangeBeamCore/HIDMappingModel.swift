@@ -13,8 +13,11 @@ public struct HIDUsageMapping: Equatable, Codable {
     }
 
     public init?(property: [String: NSNumber]) {
-        guard let source = property[Self.sourceKey]?.uint64Value,
-              let destination = property[Self.destinationKey]?.uint64Value else {
+        func usage(_ key: String) -> UInt64? {
+            guard let number = property[key], CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
+            return UInt64(exactly: number)
+        }
+        guard let source = usage(Self.sourceKey), let destination = usage(Self.destinationKey) else {
             return nil
         }
         self.source = source
@@ -94,6 +97,40 @@ public struct XiaomiHIDRecoveryRecord: Codable, Equatable {
     public var bootSession: String
     public var originalsByRegistryID: [String: [HIDUsageMapping]]
     public var ownedSources: [UInt64]?
+    public private(set) var ownedSourcesByRegistryID: [String: [UInt64]]?
+
+    // 旧版仅存全局来源，离线服务还可能留有上一次配置的原始映射。
+    private var serviceSources: [String: [UInt64]] {
+        if let saved = ownedSourcesByRegistryID { return saved }
+        let legacy = Set(ownedSources ?? originalsByRegistryID.values.flatMap { $0.map(\.source) })
+        return originalsByRegistryID.mapValues { legacy.union($0.map(\.source)).sorted() }
+    }
+
+    public var isValidForRecovery: Bool {
+        let allowed = XiaomiHIDMappingPolicy.ownedSources(customMappingEnabled: true, voiceMappingEnabled: true)
+        let services = serviceSources
+        let all = Set(services.values.joined())
+        guard !bootSession.isEmpty, all.isSubset(of: allowed),
+              Set(ownedSources ?? []).isSubset(of: allowed),
+              Set(services.keys) == Set(originalsByRegistryID.keys),
+              ownedSourcesByRegistryID == nil || Set(ownedSources ?? []) == all else { return false }
+        return originalsByRegistryID.allSatisfy { key, originals in
+            guard !key.isEmpty, let sources = services[key] else { return false }
+            return originals.allSatisfy { sources.contains($0.source) }
+        }
+    }
+
+    public func sources(for key: String) -> Set<UInt64> {
+        Set(serviceSources[key] ?? [])
+    }
+
+    public mutating func setRecovery(for key: String, sources: Set<UInt64>, originals: [HIDUsageMapping]) {
+        var services = serviceSources
+        services[key] = sources.isEmpty ? nil : sources.sorted()
+        originalsByRegistryID[key] = sources.isEmpty ? nil : originals.filter { sources.contains($0.source) }
+        ownedSourcesByRegistryID = services
+        ownedSources = Set(services.values.joined()).sorted()
+    }
 
     public init(
         bootSession: String,

@@ -177,6 +177,13 @@ func runHIDMappingModelTests() {
         checkEqual(HIDUsageMapping(property: [HIDUsageMapping.sourceKey: NSNumber(value: 1)]), nil)
     }
 
+    runTest("hid_invalid_property_rejected_without_truncation") {
+        for invalid in [NSNumber(value: true), NSNumber(value: -1), NSNumber(value: 1.5)] {
+            checkEqual(HIDUsageMapping(property: [HIDUsageMapping.sourceKey: invalid,
+                                                 HIDUsageMapping.destinationKey: 0]), nil)
+        }
+    }
+
     runTest("hid_recovery_record_roundtrip") {
         let record = XiaomiHIDRecoveryRecord(
             bootSession: "session-1",
@@ -193,5 +200,14 @@ func runHIDMappingModelTests() {
         checkEqual(decoded, record)
         checkEqual(decoded.bootSession, "session-1")
         checkEqual(decoded.originalsByRegistryID["registry-1"]?.count, 2)
+        check(decoded.isValidForRecovery, "legacy record remains readable")
+        checkEqual(decoded.sources(for: "registry-2"), [XiaomiHIDMappingPolicy.voiceSource, XiaomiHIDMappingPolicy.powerSource])
+        var mixed = decoded
+        mixed.setRecovery(for: "registry-2", sources: [XiaomiHIDMappingPolicy.voiceSource], originals: [])
+        let saved = try! JSONDecoder().decode(XiaomiHIDRecoveryRecord.self, from: JSONEncoder().encode(mixed))
+        check(saved.isValidForRecovery, "per-service record must round-trip")
+        checkEqual(saved.sources(for: "registry-2"), [XiaomiHIDMappingPolicy.voiceSource])
+        mixed.ownedSources = [123]
+        check(!mixed.isValidForRecovery, "unrelated sources cannot be restored")
     }
 }

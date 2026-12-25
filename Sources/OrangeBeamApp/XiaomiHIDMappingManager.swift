@@ -14,7 +14,17 @@ final class XiaomiHIDMappingManager {
 
     var isApplied: Bool { applied }
 
-    init(recoveryURL: URL?, logger: @escaping (String) -> Void = { logStandardError($0) }) {
+    struct Service {
+        let key: String
+        let read: () -> [HIDUsageMapping]?
+        let write: ([HIDUsageMapping]) -> Bool
+    }
+
+    private let services: (() -> [Service])?
+
+    init(recoveryURL: URL?, services: (() -> [Service])? = nil,
+         logger: @escaping (String) -> Void = { logStandardError($0) }) {
+        self.services = services
         self.recoveryURL = recoveryURL
         self.logger = logger
     }
@@ -43,50 +53,31 @@ final class XiaomiHIDMappingManager {
             customMappingEnabled: customMappingEnabled,
             voiceMappingEnabled: voiceMappingEnabled
         )
-        var record = loadRecord() ?? XiaomiHIDRecoveryRecord(bootSession: bootSession)
-        if record.bootSession != bootSession {
-            record = XiaomiHIDRecoveryRecord(bootSession: bootSession)
-        }
-        let previouslyOwned = Set(record.ownedSources ?? record.originalsByRegistryID.values.flatMap { $0.map(\.source) })
-        let dropped = previouslyOwned.subtracting(owned)
-
+        guard let previous = loadRecord(for: bootSession) else { return false }
+        var transaction = previous
+        var committed = previous
         struct Plan {
-            let service: IOHIDServiceClient
-            let registryKey: String
+            let service: Service
             let snapshot: [HIDUsageMapping]
-            let original: [HIDUsageMapping]
             let desired: [HIDUsageMapping]
         }
-
         var plans: [Plan] = []
+        var seen = Set<String>()
         for service in services {
-            let key = registryKey(service)
-            let snapshot = readMappings(service)
-            var current = snapshot
-            let previousOriginals = record.originalsByRegistryID[key] ?? []
-            if !dropped.isEmpty {
-                current = XiaomiHIDMappingPolicy.restoring(
-                    current: current,
-                    originals: previousOriginals,
-                    ownedSources: dropped
-                )
+            let key = service.key
+            guard !key.isEmpty, seen.insert(key).inserted, let snapshot = service.read() else {
+                logger("HID mapping: invalid service or unreadable snapshot")
+                return false
             }
-            let original: [HIDUsageMapping]
-            if let existing = record.originalsByRegistryID[key] {
-                var kept = existing.filter { owned.contains($0.source) }
-                let recorded = Set(kept.map(\.source))
-                for source in owned.subtracting(recorded).sorted() {
-                    // 之前由本程序接管但缺少原始记录时，不能把当前值当原始值。
-                    if previouslyOwned.contains(source) { continue }
-                    if let mapping = current.first(where: { $0.source == source }) {
-                        kept.append(mapping)
-                    }
-                }
-                original = kept
-            } else {
-                original = current.filter { owned.contains($0.source) }
-            }
-            record.originalsByRegistryID[key] = original
+            let old = previous.sources(for: key)
+            let originals = previous.originalsByRegistryID[key] ?? []
+            let added = owned.subtracting(old)
+            let combined = originals + snapshot.filter { added.contains($0.source) }
+            transaction.setRecovery(for: key, sources: old.union(owned), originals: combined)
+            committed.setRecovery(for: key, sources: owned, originals: combined)
+            let current = XiaomiHIDMappingPolicy.restoring(
+                current: snapshot, originals: originals, ownedSources: old.subtracting(owned)
+            )
             let desired = XiaomiHIDMappingPolicy.desiredMappings(
                 existing: current,
                 customMappingEnabled: customMappingEnabled,
@@ -94,142 +85,56 @@ final class XiaomiHIDMappingManager {
                 voiceKeyMode: voiceKeyMode,
                 functionTapEnabled: functionTapEnabled
             )
-            plans.append(Plan(
-                service: service,
-                registryKey: key,
-                snapshot: snapshot,
-                original: original,
-                desired: desired
-            ))
+            if normalized(desired) != normalized(snapshot) {
+                plans.append(Plan(service: service, snapshot: snapshot, desired: desired))
+            }
         }
-        record.ownedSources = owned.sorted()
 
-        guard persist(record) else {
+        guard persist(transaction) else {
             logger("HID mapping: failed to persist recovery record")
             return false
         }
-
-        var wroteAny = false
         for (index, plan) in plans.enumerated() {
-            logger("HID mapping: plan key=\(plan.registryKey) snapshot=\(plan.snapshot.count) original=\(plan.original.count) desired=\(plan.desired.count)")
-            if normalized(plan.desired) == normalized(plan.snapshot) { continue }
-            if writeMappings(plan.desired, to: plan.service) {
-                wroteAny = true
-                logger("HID mapping: wrote desired=\(plan.desired.count)")
-            } else {
-                logger("HID mapping: write failed; rolling back")
-                var rollbackFailed = false
-                for rollbackIndex in stride(from: index, through: 0, by: -1) {
-                    let item = plans[rollbackIndex]
-                    if normalized(item.desired) == normalized(item.snapshot) { continue }
-                    if !writeMappings(item.snapshot, to: item.service) {
-                        rollbackFailed = true
-                    }
+            if writeMappings(plan.desired, to: plan.service) { continue }
+            logger("HID mapping: write failed; rolling back")
+            var remaining = previous
+            // 写入可能已生效但回读失败，当前服务也要回滚。
+            for item in plans[...index].reversed() {
+                if !writeMappings(item.snapshot, to: item.service) {
+                    let key = item.service.key
+                    remaining.setRecovery(for: key, sources: transaction.sources(for: key),
+                                          originals: transaction.originalsByRegistryID[key] ?? [])
                 }
-                if rollbackFailed {
-                    _ = persist(record)
-                } else {
-                    clearRecord()
-                }
-                applied = false
-                return false
             }
+            finish(remaining)
+            applied = false
+            return false
         }
-
-        applied = true
-        if owned.isEmpty && record.originalsByRegistryID.values.allSatisfy({ $0.isEmpty }) {
-            clearRecord()
-        }
-        logger("HID mapping: applied to \(plans.count) service(s) wrote=\(wroteAny)")
-        return true
+        applied = finish(committed)
+        return applied
     }
 
     func restore() {
-        guard var record = loadRecord() else {
-            applied = false
-            return
-        }
-        let ownedList = record.ownedSources ?? record.originalsByRegistryID.values.flatMap { $0.map(\.source) }
-        let owned = Set(ownedList)
-        guard !owned.isEmpty else {
-            clearRecord()
-            applied = false
-            return
-        }
-        let services = targetServices()
-        guard !services.isEmpty else {
-            // 设备暂时不在；保留恢复记录，下次连接或启动时再恢复。
-            logger("HID mapping: restore deferred (no matching service)")
-            applied = false
-            return
-        }
-        var failed = 0
-        for service in services {
-            let key = registryKey(service)
-            guard let originals = record.originalsByRegistryID[key] else { continue }
-            let current = readMappings(service)
-            let restored = XiaomiHIDMappingPolicy.restoring(
-                current: current,
-                originals: originals,
-                ownedSources: owned
-            )
-            if writeMappings(restored, to: service) {
-                record.originalsByRegistryID.removeValue(forKey: key)
-            } else {
-                failed += 1
-            }
-        }
         applied = false
-        if record.originalsByRegistryID.isEmpty {
-            clearRecord()
-            logger("HID mapping: restored all recorded service(s)")
-        } else {
-            record.ownedSources = Array(owned)
-            _ = persist(record)
-            logger("HID mapping: restore incomplete failed=\(failed) remaining=\(record.originalsByRegistryID.count)")
-        }
+        recoverLeftovers()
     }
 
     func recoverLeftovers() {
-        guard let record = loadRecord() else { return }
-        guard let bootSession = currentBootSession() else {
-            logger("HID mapping: boot session unavailable; keeping recovery record")
-            return
-        }
-        guard record.bootSession == bootSession else {
-            clearRecord()
-            return
-        }
-        let services = targetServices()
-        guard !services.isEmpty else { return }
-        let owned = Set(record.ownedSources ?? record.originalsByRegistryID.values.flatMap { $0.map(\.source) })
-        var remaining = record
+        guard let boot = currentBootSession(), var record = loadRecord(for: boot),
+              !record.originalsByRegistryID.isEmpty else { return }
         var changed = false
-        for service in services {
-            let key = registryKey(service)
-            guard let originals = remaining.originalsByRegistryID[key] else { continue }
-            let current = readMappings(service)
+        for service in targetServices() {
+            let key = service.key
+            guard let originals = record.originalsByRegistryID[key], let current = service.read() else { continue }
             let restored = XiaomiHIDMappingPolicy.restoring(
-                current: current,
-                originals: originals,
-                ownedSources: owned
+                current: current, originals: originals, ownedSources: record.sources(for: key)
             )
-            if writeMappings(restored, to: service) {
-                remaining.originalsByRegistryID.removeValue(forKey: key)
+            if normalized(restored) == normalized(current) || writeMappings(restored, to: service) {
+                record.setRecovery(for: key, sources: [], originals: [])
                 changed = true
-            } else {
-                logger("HID mapping: leftover recovery write failed")
             }
         }
-        if changed {
-            if remaining.originalsByRegistryID.isEmpty {
-                clearRecord()
-            } else {
-                remaining.ownedSources = Array(owned)
-                _ = persist(remaining)
-            }
-            logger("HID mapping: recovered leftovers")
-        }
+        if changed { finish(record) }
     }
 
     // MARK: - Services
@@ -238,10 +143,11 @@ final class XiaomiHIDMappingManager {
         if let number = IOHIDServiceClientGetRegistryID(service) as? NSNumber {
             return number.stringValue
         }
-        return String(describing: IOHIDServiceClientGetRegistryID(service))
+        return ""
     }
 
-    private func targetServices() -> [IOHIDServiceClient] {
+    private func targetServices() -> [Service] {
+        if let services { return services() }
         let client = IOHIDEventSystemClientCreateSimpleClient(kCFAllocatorDefault)
         // 服务客户端依附于事件系统客户端；客户端提前释放会让后续属性访问崩溃。
         eventSystemClient = client
@@ -250,30 +156,35 @@ final class XiaomiHIDMappingManager {
             let vendor = (IOHIDServiceClientCopyProperty(service, kIOHIDVendorIDKey as CFString) as? NSNumber)?.intValue
             let product = (IOHIDServiceClientCopyProperty(service, kIOHIDProductIDKey as CFString) as? NSNumber)?.intValue
             return vendor == XiaomiHIDMappingPolicy.vendorID && product == XiaomiHIDMappingPolicy.productID
+        }.map { service in
+            Service(key: registryKey(service), read: { Self.readMappings(service) }, write: { mappings in
+                IOHIDServiceClientSetProperty(service, Self.userKeyMappingKey, mappings.map { $0.property } as CFArray)
+            })
         }
     }
 
-    private func readMappings(_ service: IOHIDServiceClient) -> [HIDUsageMapping] {
-        guard let raw = IOHIDServiceClientCopyProperty(service, Self.userKeyMappingKey) else { return [] }
-        guard let array = raw as? [[String: Any]] else { return [] }
-        return array.compactMap { entry in
-            var property: [String: NSNumber] = [:]
-            for (key, value) in entry {
-                if let number = value as? NSNumber {
-                    property[key] = number
-                }
-            }
-            return HIDUsageMapping(property: property)
+    static func decodeMappings(_ raw: Any) -> [HIDUsageMapping]? {
+        guard let array = raw as? [[String: Any]] else { return nil }
+        var mappings: [HIDUsageMapping] = []
+        for entry in array {
+            guard let source = entry[HIDUsageMapping.sourceKey] as? NSNumber,
+                  let destination = entry[HIDUsageMapping.destinationKey] as? NSNumber,
+                  let mapping = HIDUsageMapping(property: [HIDUsageMapping.sourceKey: source,
+                                                           HIDUsageMapping.destinationKey: destination]) else { return nil }
+            mappings.append(mapping)
         }
+        return mappings
+    }
+
+    private static func readMappings(_ service: IOHIDServiceClient) -> [HIDUsageMapping]? {
+        // 未设置 UserKeyMapping 时系统返回 nil。
+        guard let raw = IOHIDServiceClientCopyProperty(service, Self.userKeyMappingKey) else { return [] }
+        return decodeMappings(raw)
     }
 
     @discardableResult
-    private func writeMappings(_ mappings: [HIDUsageMapping], to service: IOHIDServiceClient) -> Bool {
-        let array = mappings.map { $0.property } as CFArray
-        guard IOHIDServiceClientSetProperty(service, Self.userKeyMappingKey, array) else {
-            return false
-        }
-        let readBack = readMappings(service)
+    private func writeMappings(_ mappings: [HIDUsageMapping], to service: Service) -> Bool {
+        guard service.write(mappings), let readBack = service.read() else { return false }
         return normalized(readBack) == normalized(mappings)
     }
 
@@ -298,14 +209,43 @@ final class XiaomiHIDMappingManager {
         return value.isEmpty ? nil : value
     }
 
-    private func loadRecord() -> XiaomiHIDRecoveryRecord? {
-        guard let url = recoveryURL, let data = try? Data(contentsOf: url) else { return nil }
-        return try? JSONDecoder().decode(XiaomiHIDRecoveryRecord.self, from: data)
+    private func loadRecord(for boot: String) -> XiaomiHIDRecoveryRecord? {
+        guard let url = recoveryURL else { return nil }
+        var record = XiaomiHIDRecoveryRecord(bootSession: boot)
+        do {
+            let data = try Data(contentsOf: url)
+            record = try JSONDecoder().decode(XiaomiHIDRecoveryRecord.self, from: data)
+            guard record.isValidForRecovery else { return nil }
+            if record.bootSession == boot { return record }
+            // 重启后注册表 ID 可能被复用。
+            try FileManager.default.removeItem(at: url)
+            record = XiaomiHIDRecoveryRecord(bootSession: boot)
+        } catch CocoaError.fileReadNoSuchFile {
+            // 首次接管。
+        } catch {
+            logger("HID mapping: cannot load recovery record: \(error)")
+            return nil
+        }
+        return record
+    }
+
+    @discardableResult
+    private func finish(_ record: XiaomiHIDRecoveryRecord) -> Bool {
+        if record.originalsByRegistryID.isEmpty, let url = recoveryURL {
+            do {
+                try FileManager.default.removeItem(at: url)
+                return true
+            } catch {
+                logger("HID mapping: cannot clear recovery record: \(error)")
+                return false
+            }
+        }
+        return persist(record)
     }
 
     @discardableResult
     private func persist(_ record: XiaomiHIDRecoveryRecord) -> Bool {
-        guard let url = recoveryURL else { return true }
+        guard let url = recoveryURL else { return false }
         do {
             let directory = url.deletingLastPathComponent()
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -313,12 +253,8 @@ final class XiaomiHIDMappingManager {
             try data.write(to: url, options: .atomic)
             return true
         } catch {
+            logger("HID mapping: cannot persist recovery record: \(error)")
             return false
         }
-    }
-
-    private func clearRecord() {
-        guard let url = recoveryURL else { return }
-        try? FileManager.default.removeItem(at: url)
     }
 }
