@@ -132,6 +132,65 @@ func runKeyboardInjectorTests() {
         remote.stop()
     }
 
+    runTest("xiaomi seize fallback keeps mapping and dispatches buttons") {
+        final class Monitor: XiaomiMonitoring {
+            weak var delegate: XiaomiHIDMonitorDelegate?
+            var isRunning = false
+            var isConnected = false
+            var seizeEnabled = false
+            let source = XiaomiHIDMonitor()
+            func start() {
+                isRunning = true
+                isConnected = true
+                delegate?.xiaomiMonitor(source, didChange: .connected(name: "fixture"))
+            }
+            func stop() {
+                isRunning = false
+                isConnected = false
+                delegate?.xiaomiMonitor(source, didChange: .stopped)
+            }
+            // Simulate IOHIDDeviceOpen(kIOHIDOptionsTypeSeizeDevice) failing
+            // with kIOReturnNotPrivileged: seize stays off, device stays open.
+            func setSeizeEnabled(_ enabled: Bool) { seizeEnabled = false }
+        }
+        final class Mapping: XiaomiMapping {
+            var restores = 0
+            var applies = 0
+            func recoverLeftovers() {}
+            func restore() { restores += 1 }
+            func apply(customMappingEnabled: Bool, voiceMappingEnabled: Bool, voiceKeyMode: VoiceKeyMode, functionTapEnabled: Bool) -> Bool {
+                applies += 1
+                return true
+            }
+        }
+        final class Injector: XiaomiInjecting {
+            var events: [String] = []
+            func perform(_ action: RemoteAction) { events.append("fire") }
+            func beginHold(_ action: RemoteAction) -> RemoteHoldableKey? {
+                events.append("down")
+                return action.holdableKey
+            }
+            func endHold(_ key: RemoteHoldableKey) { events.append("up") }
+        }
+        let monitor = Monitor(), mapping = Mapping(), injector = Injector()
+        var settings = XiaomiRemoteSettings.defaultSettings
+        settings.profile.setBinding(ButtonBinding(single: .init(kind: .arrowUp), holdMode: .singleHold), for: .up)
+        let remote = XiaomiRemoteCoordinator(settings: settings, monitor: monitor, mappingManager: mapping, injector: injector, uptime: { 0 }) {
+            (true, true)
+        }
+        remote.start()
+        check(monitor.isConnected)
+        check(!monitor.seizeEnabled)
+        checkEqual(mapping.applies, 1)
+        checkEqual(mapping.restores, 0)
+        checkEqual(remote.shortStatusText, "已连接 · 映射启用")
+        check(remote.shortStatusText != "映射失败")
+        remote.xiaomiMonitor(monitor.source, didPress: .up)
+        remote.xiaomiMonitor(monitor.source, didRelease: .up)
+        checkEqual(injector.events, ["down", "up"])
+        remote.stop()
+    }
+
     runTest("xiaomi paired HID reports preserve rapid taps and reset on disconnect") {
         var reports = XiaomiReportFilter()
         let up: Set<UInt16> = [XiaomiButton.up.hidUsage]

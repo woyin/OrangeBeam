@@ -236,7 +236,7 @@ final class XiaomiRemoteCoordinator: NSObject, XiaomiHIDMonitorDelegate {
     }
 
     private var acceptsButtons: Bool {
-        started && monitor.isConnected && settings.enabled && mappingApplied && monitor.seizeEnabled
+        started && monitor.isConnected && settings.enabled && mappingApplied
     }
 
     private func applyMapping() {
@@ -256,8 +256,9 @@ final class XiaomiRemoteCoordinator: NSObject, XiaomiHIDMonitorDelegate {
             mappingManager.restore()
             return
         }
+        // Seize may be refused (kIOReturnNotPrivileged) on macOS and fall back
+        // to a normal open; the UserKeyMapping still intercepts native keys.
         monitor.setSeizeEnabled(custom)
-        if custom && !monitor.seizeEnabled { releaseMapping() }
     }
 
     private func releaseMapping() {
