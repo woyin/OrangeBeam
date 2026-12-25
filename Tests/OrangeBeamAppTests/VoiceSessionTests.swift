@@ -3,6 +3,17 @@ import OrangeBeamCore
 @testable import OrangeBeamAppKit
 
 func runVoiceSessionTests() {
+    runTest("audio beginSession failure prevents key injection and mic open") {
+        let rig = VoiceRig()
+        rig.output.beginResult = false
+        let voice = rig.voice
+        voice.delegate = rig
+        voice.handleVoiceKey(pressed: true)
+        check(rig.keys.isEmpty)
+        checkEqual(rig.source, "previous")
+        checkEqual(rig.statuses.last, "虚拟音频设备未就绪")
+    }
+
     runTest("disabled voice preserves explicit offline UID without configuring audio") {
         let uid = "offline-third-party-voice-test"
         let voice = VoiceInputCoordinator(settings: VoiceInputSettings(enabled: false, deviceUID: uid))
@@ -161,6 +172,7 @@ private final class VoiceRig: VoiceSessionBridge, VoiceSessionKeys {
     var keys: [Bool] = []
     var source = "previous"
     var restored: [String] = []
+    var statuses: [String] = []
     var closed = 0
     var pcm: [Int16] { output.pcm }
     var tails: [() -> Void] { output.tails }
@@ -187,9 +199,19 @@ private final class VoiceRig: VoiceSessionBridge, VoiceSessionKeys {
     func postVoiceKey(_ key: ResolvedVoiceKey, down: Bool) { keys.append(down) }
     func startBLE(_ id: UInt8) { delegate?.xiaomiBLE(sender, didStartVoice: id) }
     func stopBLE(_ id: UInt8) {
-        (delegate as? VoiceInputCoordinator)?.xiaomiBLE(sender, didStopVoice: .remoteRelease, sessionID: id)
+        delegate?.xiaomiBLE(sender, didStopVoice: .remoteRelease, sessionID: id)
     }
     func decode(_ samples: [Int16]) { delegate?.xiaomiBLE(sender, didDecode: samples) }
+}
+
+extension VoiceRig: VoiceInputCoordinatorDelegate {
+    func voiceCoordinator(_ coordinator: VoiceInputCoordinator, didChangeStatus status: String) {
+        statuses.append(status)
+    }
+    func voiceCoordinator(_ coordinator: VoiceInputCoordinator, didChangeDevices devices: [AudioOutputDevice], selectedUID: String?) {}
+    func voiceCoordinator(_ coordinator: VoiceInputCoordinator, didChangeInputSources sources: [VoiceInputSource], selectedID: String?) {}
+    func voiceCoordinator(_ coordinator: VoiceInputCoordinator, didChangeBLE state: XiaomiBLEState) {}
+    func voiceCoordinator(_ coordinator: VoiceInputCoordinator, didIdentifyModel model: String?) {}
 }
 
 private final class MockVoiceAudio: VoiceSessionAudio {
@@ -199,8 +221,9 @@ private final class MockVoiceAudio: VoiceSessionAudio {
     var tones = 0
     var pcm: [Int16] = []
     var tails: [() -> Void] = []
+    var beginResult = true
     func configure(deviceID: UInt32) throws { configures += 1; isReady = true }
-    func beginSession() { pcm = [] }
+    @discardableResult func beginSession() -> Bool { pcm = []; return beginResult }
     func enqueue(samples: [Int16]) { pcm += samples }
     func endSession(completion: @escaping () -> Void) { tails.append(completion) }
     func playTestTone(duration: Double) { tones += 1 }

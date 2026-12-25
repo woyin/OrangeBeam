@@ -62,6 +62,10 @@ func runATVVProtocolTests() {
         check(link.acceptCapabilities())
         checkEqual(link.timeout(now: 99), nil)
         check(!link.start(7))
+        check(link.remoteStart(115))
+        checkEqual(link.sessionID, 115)
+        check(!link.open()) // Already opened by remote START; do not send duplicate MIC_OPEN.
+        checkEqual(link.remoteStop(), 115)
         check(link.open())
         check(!link.start(7))
         check(link.close())

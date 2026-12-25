@@ -348,12 +348,12 @@ final class XiaomiBluetoothBridge: NSObject {
             let name = deviceName.isEmpty ? "小米遥控器" : deviceName
             state = .ready(name: name)
         case 0x04:
-            guard isReady, link.opened else { return }
+            guard isReady else { return }
             if bytes.count > 2, bytes[2] != 0x02 {
                 if link.sessionID == nil { failAndDisconnect("仅支持 16kHz 语音") }
                 return
             }
-            startStreaming(sessionID: bytes.count > 3 ? bytes[3] : nil)
+            startStreaming(sessionID: bytes.count > 3 ? bytes[3] : nil, remoteInitiated: true)
         case 0x00:
             let reason = ATVVProtocol.voiceStopReason(for: bytes)
             stopStreaming(reason: reason)
@@ -391,8 +391,9 @@ final class XiaomiBluetoothBridge: NSObject {
         }
     }
 
-    private func startStreaming(sessionID: UInt8?) {
-        guard link.start(sessionID), let sessionID = link.sessionID else { return }
+    private func startStreaming(sessionID: UInt8?, remoteInitiated: Bool = false) {
+        let accepted = remoteInitiated ? link.remoteStart(sessionID) : link.start(sessionID)
+        guard accepted, let sessionID = link.sessionID else { return }
         accumulator.reset()
         decoder.reset()
         delegate?.xiaomiBLE(self, didStartVoice: sessionID)

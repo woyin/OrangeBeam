@@ -119,6 +119,7 @@ final class VoiceInputCoordinator: NSObject, XiaomiBluetoothBridgeDelegate {
         if (settings.voiceKeyMode.requiresAccessibility || plan.requiresFunctionTap) && !environment.permitted() {
             return updateStatus("需要辅助功能权限")
         }
+        guard audio.beginSession() else { return updateStatus("虚拟音频设备未就绪") }
         var switched: (String, String)?
         let target = settings.targetInputSourceID
         if settings.autoSwitchInputSource, !target.isEmpty, let current = environment.current(),
@@ -134,7 +135,6 @@ final class VoiceInputCoordinator: NSObject, XiaomiBluetoothBridgeDelegate {
             injector.postVoiceKey(key, down: true)
         }
         timing.notice("trigger down session=\(snapshot.id)")
-        audio.beginSession()
         if !buffered.isEmpty { audio.enqueue(samples: buffered) }
         bridge.openMicrophone()
         updateWatchdog()
@@ -344,10 +344,10 @@ final class VoiceInputCoordinator: NSObject, XiaomiBluetoothBridgeDelegate {
     }
 
     func xiaomiBLE(_ bridge: XiaomiBluetoothBridge, didStopVoice reason: BluetoothVoiceStopReason) {
-        xiaomiBLE(bridge, didStopVoice: reason, sessionID: nil)
+        finishSession(remote: true, id: nil)
     }
 
-    func xiaomiBLE(_ bridge: XiaomiBluetoothBridge, didStopVoice reason: BluetoothVoiceStopReason, sessionID: UInt8?) {
+    func xiaomiBLE(_ bridge: XiaomiBluetoothBridge, didStopVoice reason: BluetoothVoiceStopReason, sessionID: UInt8) {
         finishSession(remote: true, id: sessionID)
     }
 

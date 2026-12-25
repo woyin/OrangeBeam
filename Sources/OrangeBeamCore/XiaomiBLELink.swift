@@ -135,6 +135,20 @@ package struct XiaomiBLELink {
         return true
     }
 
+    /// Explicit ATVV START (0x04) can arrive from the remote before macOS
+    /// delivers the HID key-down report. Accept it when ready and not closing,
+    /// so subsequent openMicrophone() does not interrupt the active stream.
+    package mutating func remoteStart(_ id: UInt8?) -> Bool {
+        if opened { return start(id) }
+        guard phase == .ready, !queue.contains(where: { if case .close = $0 { return true }; return false }) else {
+            return false
+        }
+        opened = true
+        deviceSessionID = id
+        sessionID = id ?? 0
+        return true
+    }
+
     package mutating func start(_ id: UInt8?) -> Bool {
         guard opened else { return false }
         // Audio may precede START. Learn the wire ID for CLOSE without

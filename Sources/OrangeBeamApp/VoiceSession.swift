@@ -16,7 +16,7 @@ protocol VoiceSessionAudio: AnyObject {
     var isReady: Bool { get }
     var levelPercent: Int { get set }
     func configure(deviceID: UInt32) throws
-    func beginSession()
+    @discardableResult func beginSession() -> Bool
     func enqueue(samples: [Int16])
     func endSession(completion: @escaping () -> Void)
     func playTestTone(duration: Double)

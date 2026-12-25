@@ -1097,6 +1097,9 @@ extension AppController: XiaomiRemoteCoordinatorDelegate {
     }
 
     func xiaomiCoordinator(_ coordinator: XiaomiRemoteCoordinator, didChangeConnection connected: Bool) {
+        if !connected {
+            voice.handleHIDDisconnect()
+        }
         refreshPanel(permissions: false)
         refreshMenu()
     }
