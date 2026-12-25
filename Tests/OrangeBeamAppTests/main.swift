@@ -11,6 +11,7 @@ runKeyboardInjectorTests()
 runVirtualAudioOutputTests()
 runAudioDriverInstallerTests()
 runXiaomiIntegrationTests()
+runVoiceSessionTests()
 
 print("OrangeBeamAppTests: \(passedTests) passed, \(failedTests) failed (\(passedAssertions) assertions)")
 exit(failedTests == 0 ? 0 : 1)

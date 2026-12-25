@@ -21,36 +21,31 @@ final class VoiceInputCoordinator: NSObject, XiaomiBluetoothBridgeDelegate {
     private(set) var identifiedModel: String?
 
     private let timing = Logger(subsystem: "io.github.woyin.orangebeam", category: "voice")
-    private let bridge: XiaomiBluetoothBridge
-    private let audio: VirtualAudioOutput
-    private let injector: KeyboardInjector
-
-    private struct SessionSnapshot {
-        let id: Int
-        let startedAt = Date()
-        let plan: VoiceTriggerPlan
-        let resolvedVoiceKey: ResolvedVoiceKey?
-        let previousInputSourceID: String?
-    }
-
-    private var draining = false
-    private var sessionCounter = 0
-    private var activeSession: SessionSnapshot?
+    private let bridge: VoiceSessionBridge
+    private let audio: VoiceSessionAudio
+    private let injector: VoiceSessionKeys
+    private let environment: VoiceSessionEnvironment
+    private var session = VoiceSession()
     private var audioWatchdogTimer: Timer?
-    private var lastDecodedAt: Date?
     private var lastErrorText: String?
-    /// Master switch from the System page; off stops BLE and audio.
+    private var stopped = false
     private(set) var featureEnabled = true
+    private var enabled: Bool { featureEnabled && settings.enabled && !stopped }
 
-    init(settings: VoiceInputSettings) {
+    init(settings: VoiceInputSettings,
+         bridge: VoiceSessionBridge = XiaomiBluetoothBridge(delegate: nil),
+         audio: VoiceSessionAudio = VirtualAudioOutput(),
+         injector: VoiceSessionKeys = KeyboardInjector(),
+         environment: VoiceSessionEnvironment = VoiceSessionEnvironment()) {
         var initial = settings
         initial.outputLevelPercent = min(max(initial.outputLevelPercent, 0), 1000)
         self.settings = initial
         self.audioDevices = []
         self.inputSources = []
-        self.bridge = XiaomiBluetoothBridge(delegate: nil)
-        self.audio = VirtualAudioOutput()
-        self.injector = KeyboardInjector()
+        self.bridge = bridge
+        self.audio = audio
+        self.injector = injector
+        self.environment = environment
         super.init()
         self.bridge.delegate = self
         self.audio.levelPercent = initial.outputLevelPercent
@@ -70,19 +65,24 @@ final class VoiceInputCoordinator: NSObject, XiaomiBluetoothBridgeDelegate {
 
     func start() {
         guard featureEnabled else { return }
-        if settings.enabled {
-            bridge.start()
-        }
+        stopped = false
+        if settings.enabled { bridge.start() }
         refreshAudioDevices()
         refreshInputSources()
         notifyStatus()
     }
 
     func stop() {
-        completeSession()
+        stopped = true
+        shutDown()
+        notifyStatus()
+    }
+
+    private func shutDown() {
+        handleHIDDisconnect()
         bridge.stop()
         audio.stop()
-        notifyStatus()
+        lastErrorText = nil
     }
 
     func update(settings newSettings: VoiceInputSettings) {
@@ -91,114 +91,64 @@ final class VoiceInputCoordinator: NSObject, XiaomiBluetoothBridgeDelegate {
         updated.outputLevelPercent = min(max(updated.outputLevelPercent, 0), 1000)
         settings = updated
         audio.levelPercent = updated.outputLevelPercent
-        guard featureEnabled else {
-            onMappingNeedsUpdate?()
-            notifyStatus()
-            return
-        }
-        if old.enabled != updated.enabled {
-            if updated.enabled {
-                bridge.start()
-            } else {
-                bridge.stop()
-            }
-        }
-        if updated.enabled {
-            if old.driverMode != updated.driverMode || old.deviceUID != updated.deviceUID || audioDevices.isEmpty || !audio.isReady {
+        if enabled {
+            if !old.enabled { bridge.start() }
+            if !old.enabled || old.driverMode != updated.driverMode || old.deviceUID != updated.deviceUID || audioDevices.isEmpty || !audio.isReady {
                 refreshAudioDevices()
             }
-        } else if old.driverMode != updated.driverMode || old.deviceUID != updated.deviceUID {
-            _ = configureAudio()
+        } else if old.enabled && !updated.enabled {
+            shutDown()
         }
         onMappingNeedsUpdate?()
-        if !updated.enabled {
-            completeSession()
-        }
         notifyStatus()
     }
 
     func handleVoiceKey(pressed: Bool) {
-        guard featureEnabled, settings.enabled else {
+        guard enabled else { return }
+        if !pressed {
+            finishSession(remote: false)
             return
         }
-        timing.notice("HID pressed=\(pressed) active=\(self.activeSession != nil) draining=\(self.draining)")
-        if pressed {
-            // A new press supersedes any pending release.
-            completeSession()
-            guard bridge.isReady else {
-                updateStatus("蓝牙未就绪")
-                return
-            }
-            if !audio.isReady && !configureAudio() {
-                updateStatus("虚拟音频设备未就绪")
-                return
-            }
-            let plan = settings.triggerPlan
-            guard let resolvedVoiceKey = settings.resolvedVoiceKey else {
-                updateStatus("请先录制语音触发快捷键")
-                return
-            }
-            let needsInjection = settings.voiceKeyMode.requiresAccessibility || plan.requiresFunctionTap
-            if needsInjection && !KeyboardInjector.hasAccessibilityPermission() {
-                updateStatus("需要辅助功能权限")
-                return
-            }
-            var previousInputSourceID: String?
-            if settings.autoSwitchInputSource {
-                let current = InputSourceSwitcher.currentInputSourceID()
-                previousInputSourceID = current
-                let target = settings.targetInputSourceID
-                if !target.isEmpty && target != current {
-                    _ = InputSourceSwitcher.selectInputSource(id: target)
-                }
-            }
-            sessionCounter += 1
-            let snapshot = SessionSnapshot(
-                id: sessionCounter,
-                plan: plan,
-                resolvedVoiceKey: resolvedVoiceKey,
-                previousInputSourceID: previousInputSourceID
-            )
-            activeSession = snapshot
-            if plan.requiresFunctionTap {
-                if let start = plan.startShortcut {
-                    injector.performKeyShortcut(start)
-                } else {
-                    injector.performKeyShortcut(VoiceShortcuts.fnTap)
-                }
-            } else if let key = snapshot.resolvedVoiceKey, key.mode != .function {
-                injector.postVoiceKey(key, down: true)
-            }
-            timing.notice("trigger down session=\(snapshot.id)")
-            audio.beginSession()
-            bridge.openMicrophone()
-            startAudioWatchdog()
-            updateStatus("正在收音")
-        } else {
-            guard activeSession != nil, !draining else { return }
-            bridge.closeMicrophone()
-            finishSession()
+        guard !session.isRecording else { return }
+        completeSession()
+        defer { if !session.isRecording { discardPending() } }
+        guard bridge.isReady else { return updateStatus("蓝牙未就绪") }
+        guard audio.isReady || configureAudio() else { return updateStatus("虚拟音频设备未就绪") }
+        let plan = settings.triggerPlan
+        guard let key = settings.resolvedVoiceKey else { return updateStatus("请先录制语音触发快捷键") }
+        if (settings.voiceKeyMode.requiresAccessibility || plan.requiresFunctionTap) && !environment.permitted() {
+            return updateStatus("需要辅助功能权限")
         }
+        var switched: (String, String)?
+        let target = settings.targetInputSourceID
+        if settings.autoSwitchInputSource, !target.isEmpty, let current = environment.current(),
+           !current.isEmpty, current != target, environment.select(target) {
+            switched = (current, target)
+        }
+        let now = environment.now()
+        expirePending(at: now)
+        let (snapshot, buffered) = session.begin(plan: plan, key: key, switched: switched, at: now)
+        if plan.requiresFunctionTap {
+            injector.performKeyShortcut(plan.startShortcut ?? VoiceShortcuts.fnTap)
+        } else if key.mode != .function {
+            injector.postVoiceKey(key, down: true)
+        }
+        timing.notice("trigger down session=\(snapshot.id)")
+        audio.beginSession()
+        if !buffered.isEmpty { audio.enqueue(samples: buffered) }
+        bridge.openMicrophone()
+        updateWatchdog()
+        notifyStatus()
     }
 
     func refreshAudioDevices() {
-        let devices = VirtualAudioOutput.outputDevices()
-        audioDevices = devices
-        if settings.driverMode == .existing {
-            let existing = VirtualAudioOutput.existingDevices(from: devices)
-            if settings.deviceUID.isEmpty || !existing.contains(where: { $0.uid == settings.deviceUID }) {
-                if let preferred = VirtualAudioOutput.preferredDevice(from: devices) {
-                    settings.deviceUID = preferred.uid
-                    onSettingsChanged?(settings)
-                } else if !settings.deviceUID.isEmpty {
-                    settings.deviceUID = ""
-                    onSettingsChanged?(settings)
-                }
-            }
+        audioDevices = environment.devices()
+        if settings.driverMode == .existing, settings.deviceUID.isEmpty,
+           let preferred = VirtualAudioOutput.preferredDevice(from: audioDevices) {
+            settings.deviceUID = preferred.uid
+            onSettingsChanged?(settings)
         }
-        if settings.enabled && featureEnabled {
-            _ = configureAudio()
-        }
+        if enabled { _ = configureAudio() }
         delegate?.voiceCoordinator(self, didChangeDevices: audioDevices, selectedUID: selectedUIDForUI)
         notifyStatus()
     }
@@ -206,21 +156,22 @@ final class VoiceInputCoordinator: NSObject, XiaomiBluetoothBridgeDelegate {
     func selectAudioDevice(uid: String) {
         guard settings.driverMode == .existing else { return }
         settings.deviceUID = uid
-        _ = configureAudio()
+        if enabled { _ = configureAudio() }
         delegate?.voiceCoordinator(self, didChangeDevices: audioDevices, selectedUID: settings.deviceUID.isEmpty ? nil : settings.deviceUID)
         onSettingsChanged?(settings)
         notifyStatus()
     }
 
     func playTestTone() {
+        guard enabled else { return }
         if audioDevices.isEmpty {
-            audioDevices = VirtualAudioOutput.outputDevices()
+            audioDevices = environment.devices()
         }
         if !audio.isReady && !configureAudio() {
             notifyStatus()
             return
         }
-        audio.playTestTone()
+        audio.playTestTone(duration: 1)
     }
 
     func refreshInputSources() {
@@ -230,7 +181,12 @@ final class VoiceInputCoordinator: NSObject, XiaomiBluetoothBridgeDelegate {
     }
 
     var statusText: String {
-        if !featureEnabled { return "已停用" }
+        guard enabled else { return "已停用" }
+        switch session.phase {
+        case .recording: return "正在收音"
+        case .draining: return "正在结束收音"
+        case .idle: break
+        }
         let bluetoothPart = "蓝牙：\(bridge.state.displayName)"
         let driverPart = "驱动：\(settings.driverMode.shortName)"
         let audioPart = audio.isReady ? "音频已就绪" : "音频未就绪"
@@ -248,82 +204,82 @@ final class VoiceInputCoordinator: NSObject, XiaomiBluetoothBridgeDelegate {
 
     // MARK: - Session
 
-    /// Remote release events are rare but not guaranteed (Bluetooth glitches,
-    /// sleep/wake, or a dropped HID report). Without this guard the injected
-    /// voice key stays down and the next press is ignored. Audio packets keep
-    /// arriving while the remote microphone is open, so a sustained gap means
-    /// the session is over even if no stop event arrived.
-    private func startAudioWatchdog() {
-        stopAudioWatchdog()
-        lastDecodedAt = nil
-        let timer = Timer(timeInterval: 0.4, repeats: true) { [weak self] _ in
-            self?.checkAudioWatchdog()
+    private func updateWatchdog() {
+        guard session.isRecording || session.hasPending else {
+            audioWatchdogTimer?.invalidate()
+            audioWatchdogTimer = nil
+            return
+        }
+        guard audioWatchdogTimer == nil else { return }
+        let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] timer in
+            guard let self else { return timer.invalidate() }
+            self.checkAudioWatchdog()
         }
         RunLoop.main.add(timer, forMode: .common)
         audioWatchdogTimer = timer
     }
 
-    private func stopAudioWatchdog() {
-        audioWatchdogTimer?.invalidate()
-        audioWatchdogTimer = nil
+    func checkAudioWatchdog() {
+        let now = environment.now()
+        expirePending(at: now)
+        guard case let .recording(snapshot, _, last) = session.phase, now - last >= 1.5 else { return }
+        timing.notice("audio watchdog ended session=\(snapshot.id)")
+        handleHIDDisconnect()
     }
 
-    private func checkAudioWatchdog() {
-        guard let snapshot = activeSession, !draining else {
-            stopAudioWatchdog()
-            return
+    private func expirePending(at now: TimeInterval) {
+        if session.expirePending(at: now) {
+            bridge.closeMicrophone()
+            updateWatchdog()
         }
-        let idle = Date().timeIntervalSince(lastDecodedAt ?? snapshot.startedAt)
-        guard idle > 1.5 else { return }
-        logStandardError("VOICE INPUT audio watchdog ended session=\(snapshot.id) idle_ms=\(Int(idle * 1000))")
+    }
+
+    private func discardPending() {
+        guard session.hasPending else { return }
+        session.clearPending()
         bridge.closeMicrophone()
+        updateWatchdog()
+    }
+
+    func handleHIDDisconnect() {
+        let close = session.isRecording || session.hasPending
+        session.clearPending()
         completeSession()
+        if close { bridge.closeMicrophone() }
+        updateWatchdog()
     }
 
-    private func finishSession() {
-        guard let snapshot = activeSession, !draining else { return }
-        stopAudioWatchdog()
-        timing.notice("audio tail session=\(snapshot.id)")
-        draining = true
-        audio.endSession { [weak self] in
-            guard let self, self.activeSession?.id == snapshot.id else { return }
-            self.completeSession()
-        }
+    private func finishSession(remote: Bool, id: UInt8? = nil) {
+        let tail = session.drain(remote: remote, id: id)
+        updateWatchdog()
+        guard let tail else { return }
+        if !remote { bridge.closeMicrophone() }
+        timing.notice("audio tail session=\(tail)")
+        notifyStatus()
+        audio.endSession { [weak self] in self?.completeSession(tailID: tail) }
     }
 
-    private func completeSession() {
-        guard let snapshot = activeSession else { return }
-        stopAudioWatchdog()
-        activeSession = nil
-        draining = false
-        releaseVoiceKeys(snapshot)
-        timing.notice("trigger up session=\(snapshot.id)")
-        restoreInputSource(previous: snapshot.previousInputSourceID)
-        updateStatus("已停止")
-    }
-
-    private func releaseVoiceKeys(_ snapshot: SessionSnapshot) {
+    private func completeSession(tailID: Int? = nil) {
+        guard let snapshot = session.complete(tailID: tailID) else { return }
         if snapshot.plan.requiresFunctionTap {
             injector.performKeyShortcut(VoiceShortcuts.fnTap)
-        } else if let key = snapshot.resolvedVoiceKey, key.mode != .function {
-            injector.postVoiceKey(key, down: false)
+        } else if snapshot.key.mode != .function {
+            injector.postVoiceKey(snapshot.key, down: false)
         }
-    }
-
-    private func restoreInputSource(previous: String?) {
-        guard let previous, !previous.isEmpty else { return }
-        let current = InputSourceSwitcher.currentInputSourceID()
-        if previous != current {
-            _ = InputSourceSwitcher.restoreInputSource(id: previous)
+        timing.notice("trigger up session=\(snapshot.id)")
+        if let switched = snapshot.switched, environment.current() == switched.target {
+            _ = environment.restore(switched.previous)
         }
+        updateStatus(enabled ? "已停止" : statusText)
     }
 
     // MARK: - Audio Configuration
 
     @discardableResult
     private func configureAudio() -> Bool {
+        guard enabled else { return false }
         if audioDevices.isEmpty {
-            audioDevices = VirtualAudioOutput.outputDevices()
+            audioDevices = environment.devices()
         }
         let device = VirtualAudioOutput.targetDevice(
             from: audioDevices,
@@ -374,30 +330,32 @@ final class VoiceInputCoordinator: NSObject, XiaomiBluetoothBridgeDelegate {
 
     func xiaomiBLE(_ bridge: XiaomiBluetoothBridge, didChange state: XiaomiBLEState) {
         delegate?.voiceCoordinator(self, didChangeBLE: state)
-        if activeSession != nil {
-            switch state {
-            case .ready:
-                break
-            default:
-                finishSession()
-            }
+        switch state {
+        case .ready: break
+        default: handleHIDDisconnect()
         }
         notifyStatus()
     }
 
     func xiaomiBLE(_ bridge: XiaomiBluetoothBridge, didStartVoice sessionID: UInt8) {
-        updateStatus("正在收音")
+        guard enabled, self.bridge.isReady else { return }
+        session.startBLE(sessionID, at: environment.now())
+        updateWatchdog()
     }
 
     func xiaomiBLE(_ bridge: XiaomiBluetoothBridge, didStopVoice reason: BluetoothVoiceStopReason) {
-        finishSession()
+        xiaomiBLE(bridge, didStopVoice: reason, sessionID: nil)
+    }
+
+    func xiaomiBLE(_ bridge: XiaomiBluetoothBridge, didStopVoice reason: BluetoothVoiceStopReason, sessionID: UInt8?) {
+        finishSession(remote: true, id: sessionID)
     }
 
     func xiaomiBLE(_ bridge: XiaomiBluetoothBridge, didDecode samples: [Int16]) {
-        guard activeSession != nil, !draining else { return }
-        if lastDecodedAt == nil { timing.notice("first PCM session=\(self.sessionCounter)") }
-        lastDecodedAt = Date()
-        audio.enqueue(samples: samples)
+        guard enabled else { return }
+        let now = environment.now()
+        expirePending(at: now)
+        if session.receive(samples, at: now) { audio.enqueue(samples: samples) }
     }
 
     func xiaomiBLE(_ bridge: XiaomiBluetoothBridge, didUpdateBattery level: Int?) {
