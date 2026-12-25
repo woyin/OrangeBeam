@@ -2,6 +2,111 @@ import Foundation
 import OrangeBeamCore
 
 func runATVVProtocolTests() {
+    runTest("xiaomi_ble_deadlines_and_retry_budget") {
+        var link = XiaomiBLELink()
+        link.connect(now: 0)
+        checkEqual(link.timeout(now: 9), nil)
+        checkEqual(link.timeout(now: 10), .disconnect)
+        checkEqual(link.retryDelay(), 2)
+        link.connect(now: 12)
+        link.connected(now: 13)
+        checkEqual(link.timeout(now: 22), nil)
+        checkEqual(link.timeout(now: 23), .disconnect)
+        checkEqual(link.retryDelay(), 4)
+        checkEqual(link.retryDelay(), 8)
+        checkEqual(link.retryDelay(), nil)
+        link = XiaomiBLELink()
+        link.connected(now: 0)
+        check(!link.acceptCapabilities())
+        check(link.requestCapabilities())
+        check(!link.requestCapabilities())
+        for attempt in 1...3 {
+            let now = Double(attempt - 1) * 2
+            checkEqual(link.nextWrite(mode: .unacknowledged, now: now), .capabilities)
+            checkEqual(link.timeout(now: now + 2), attempt == 3 ? .disconnect : .retryCapabilities)
+        }
+    }
+
+    runTest("xiaomi_ble_backpressure_ack_and_failure") {
+        typealias Mode = XiaomiBLELink.WriteMode
+        checkEqual(Mode.select(withoutResponse: true, withResponse: false, writable: false), .blocked)
+        checkEqual(Mode.select(withoutResponse: false, withResponse: false, writable: true), nil)
+        checkEqual(Mode.select(withoutResponse: false, withResponse: true, writable: false), .acknowledged)
+        checkEqual(Mode.select(withoutResponse: true, withResponse: true, writable: true), .unacknowledged)
+        var link = XiaomiBLELink()
+        link.connected(now: 0)
+        check(link.requestCapabilities())
+        checkEqual(link.nextWrite(mode: .blocked, now: 0), nil)
+        check(!link.acceptCapabilities())
+        checkEqual(link.nextWrite(mode: .acknowledged, now: 1), .capabilities)
+        check(link.acceptCapabilities())
+        check(!link.acceptCapabilities())
+        check(link.open())
+        checkEqual(link.nextWrite(mode: .unacknowledged, now: 1), nil)
+        check(link.acknowledge(success: true))
+        checkEqual(link.nextWrite(mode: .acknowledged, now: 2), .open)
+        check(!link.acknowledge(success: false))
+        checkEqual(link.sessionID, nil)
+        check(!link.start(2))
+        link.connected(now: 3)
+        check(link.requestCapabilities())
+        checkEqual(link.nextWrite(mode: .blocked, now: 3), nil)
+        checkEqual(link.timeout(now: 6), .disconnect)
+    }
+
+    runTest("xiaomi_ble_stream_late_notifications_and_reconnect") {
+        var link = XiaomiBLELink()
+        link.connected(now: 0)
+        check(link.requestCapabilities())
+        checkEqual(link.nextWrite(mode: .unacknowledged, now: 0), .capabilities)
+        check(link.acceptCapabilities())
+        checkEqual(link.timeout(now: 99), nil)
+        check(!link.start(7))
+        check(link.open())
+        check(!link.start(7))
+        check(link.close())
+        checkEqual(link.nextWrite(mode: .unacknowledged, now: 1), nil)
+        check(link.open())
+        checkEqual(link.nextWrite(mode: .unacknowledged, now: 2), .open)
+        check(link.start(7))
+        check(!link.start(7))
+        check(!link.start(8))
+        checkEqual(link.remoteStop(), 7)
+        checkEqual(link.remoteStop(), nil)
+        check(!link.start(7))
+        check(link.open())
+        checkEqual(link.nextWrite(mode: .unacknowledged, now: 3), .open)
+        check(link.start(9))
+        check(link.close())
+        checkEqual(link.nextWrite(mode: .unacknowledged, now: 4), .close(9))
+        checkEqual(link.remoteStop(), nil)
+        link.connect(now: 5)
+        check(!link.start(9))
+        check(!link.acceptCapabilities())
+    }
+
+    runTest("xiaomi_ble_audio_first_and_ack_timeout") {
+        var link = XiaomiBLELink()
+        link.connected(now: 0)
+        check(link.requestCapabilities())
+        checkEqual(link.nextWrite(mode: .unacknowledged, now: 0), .capabilities)
+        check(link.acceptCapabilities())
+        check(link.open())
+        checkEqual(link.nextWrite(mode: .acknowledged, now: 1), .open)
+        check(link.start(nil)) // audio before START, no device ID yet
+        check(!link.start(42))
+        checkEqual(link.sessionID, 0)
+        check(link.close())
+        check(link.acknowledge(success: true))
+        checkEqual(link.nextWrite(mode: .acknowledged, now: 2), .close(42))
+        check(link.open())
+        checkEqual(link.timeout(now: 5), .disconnect)
+        link.reset()
+        checkEqual(link.deadline, nil)
+        checkEqual(link.nextWrite(mode: .unacknowledged, now: 6), nil)
+        check(!link.opened)
+    }
+
     runTest("atvv_uuids_and_commands") {
         checkEqual(ATVVProtocol.serviceUUID, "AB5E0001-5A21-4F05-BC7D-AF01F617B664")
         checkEqual(ATVVProtocol.transmitUUID, "AB5E0002-5A21-4F05-BC7D-AF01F617B664")

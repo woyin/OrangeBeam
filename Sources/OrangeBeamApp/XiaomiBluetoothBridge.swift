@@ -39,9 +39,18 @@ protocol XiaomiBluetoothBridgeDelegate: AnyObject {
     func xiaomiBLE(_ bridge: XiaomiBluetoothBridge, didChange state: XiaomiBLEState)
     func xiaomiBLE(_ bridge: XiaomiBluetoothBridge, didStartVoice sessionID: UInt8)
     func xiaomiBLE(_ bridge: XiaomiBluetoothBridge, didStopVoice reason: BluetoothVoiceStopReason)
+    func xiaomiBLE(_ bridge: XiaomiBluetoothBridge, didStopVoice reason: BluetoothVoiceStopReason, sessionID: UInt8)
     func xiaomiBLE(_ bridge: XiaomiBluetoothBridge, didDecode samples: [Int16])
     func xiaomiBLE(_ bridge: XiaomiBluetoothBridge, didUpdateBattery level: Int?)
     func xiaomiBLE(_ bridge: XiaomiBluetoothBridge, didIdentifyModel model: String?)
+}
+
+extension XiaomiBluetoothBridgeDelegate {
+    func xiaomiBLE(_ bridge: XiaomiBluetoothBridge, didStopVoice reason: BluetoothVoiceStopReason, sessionID: UInt8) {
+        xiaomiBLE(bridge, didStopVoice: reason)
+    }
+
+    func xiaomiBLE(_ bridge: XiaomiBluetoothBridge, didStopVoice reason: BluetoothVoiceStopReason) {}
 }
 
 final class XiaomiBluetoothBridge: NSObject {
@@ -62,7 +71,7 @@ final class XiaomiBluetoothBridge: NSObject {
     private var central: CBCentralManager?
     private var running = false
     private var targetPeripheral: CBPeripheral?
-    private var knownPeripheral: CBPeripheral?
+    private var knownID: UUID?
     private var transmitCharacteristic: CBCharacteristic?
     private var audioCharacteristic: CBCharacteristic?
     private var controlCharacteristic: CBCharacteristic?
@@ -73,18 +82,15 @@ final class XiaomiBluetoothBridge: NSObject {
     private var decoder = IMAADPCMDecoder()
     private var accumulator = FrameAccumulator()
     private var pendingSync: (predictor: Int, stepIndex: Int)?
-    private var streaming = false
-    private var microphoneOpened = false
-    private var sessionID: UInt8 = 0
-    private var lastStopTime: Date?
+    private var link = XiaomiBLELink()
+    private var deadlineWorkItem: DispatchWorkItem?
+    private var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
 
     private var reconnectWorkItem: DispatchWorkItem?
     private var modelTimeoutWorkItem: DispatchWorkItem?
     private var wakeObserver: NSObjectProtocol?
     private var deviceName = ""
-    private var hasRequestedCapabilities = false
     private var modelCheckCompleted = false
-    private var pendingFailure: String?
 
     init(delegate: XiaomiBluetoothBridgeDelegate?) {
         self.delegate = delegate
@@ -115,59 +121,31 @@ final class XiaomiBluetoothBridge: NSObject {
 
     func stop() {
         running = false
-        reconnectWorkItem?.cancel()
-        reconnectWorkItem = nil
-        modelTimeoutWorkItem?.cancel()
-        modelTimeoutWorkItem = nil
-        pendingFailure = nil
         removeWakeObserver()
-        central?.stopScan()
-        if let peripheral = targetPeripheral {
-            central?.cancelPeripheralConnection(peripheral)
-        }
-        targetPeripheral = nil
-        knownPeripheral = nil
-        clearCharacteristics()
-        resetSession()
+        resetForCentralUnavailable()
+        central?.delegate = nil
+        central = nil
+        knownID = nil
         state = .stopped
     }
 
     func openMicrophone() {
-        guard isReady else {
-            return
-        }
-        guard !microphoneOpened, !streaming else {
-            return
-        }
-        let version = capabilities?.version ?? 0x0100
-        let codec = capabilities?.selectedCodec ?? 0x02
-        let payload = ATVVProtocol.microphoneOpen(version: version, codec: codec)
-        let wrote = writeToTransmit(payload)
-        if wrote {
-            microphoneOpened = true
-        }
+        guard isReady, link.open() else { return }
+        drainWrites()
     }
 
     func closeMicrophone() {
-        guard isReady else {
-            return
-        }
-        guard microphoneOpened || streaming else {
-            return
-        }
-        let version = capabilities?.version ?? 0x0100
-        let payload = ATVVProtocol.microphoneClose(version: version, sessionID: sessionID)
-        _ = writeToTransmit(payload)
-        microphoneOpened = false
-        streaming = false
-        lastStopTime = Date()
+        guard isReady, link.close() else { return }
+        resetAudio()
+        drainWrites()
     }
 
     // MARK: - Scan / Connect
 
     private func beginScanOrReconnect() {
-        guard running, central?.state == .poweredOn else { return }
-        if let known = knownPeripheral {
+        guard running, let central, central.state == .poweredOn, targetPeripheral == nil,
+              reconnectWorkItem == nil else { return }
+        if let knownID, let known = central.retrievePeripherals(withIdentifiers: [knownID]).first {
             connect(known)
         } else {
             startScan()
@@ -193,47 +171,71 @@ final class XiaomiBluetoothBridge: NSObject {
     }
 
     private func connect(_ peripheral: CBPeripheral) {
-        guard running, central?.state == .poweredOn else { return }
-        reconnectWorkItem?.cancel()
-        reconnectWorkItem = nil
+        guard running, central?.state == .poweredOn, targetPeripheral == nil else { return }
         central?.stopScan()
         targetPeripheral = peripheral
-        knownPeripheral = peripheral
+        knownID = peripheral.identifier
         peripheral.delegate = self
-        if let name = peripheral.name, !name.isEmpty {
-            deviceName = name
-        }
+        deviceName = peripheral.name ?? ""
+        link.connect(now: now)
+        armDeadline()
         state = .connecting
         central?.connect(peripheral, options: nil)
     }
 
-    private func scheduleReconnect() {
-        guard running else { return }
-        reconnectWorkItem?.cancel()
+    private func scheduleReconnect(_ message: String) {
+        guard running, let delay = link.retryDelay() else {
+            if running { state = .failed(message) }
+            return
+        }
         state = .reconnecting
         let item = DispatchWorkItem { [weak self] in
-            guard let self = self, self.running else { return }
+            guard let self, self.running else { return }
             self.reconnectWorkItem = nil
-            guard let central = self.central, central.state == .poweredOn else { return }
-            self.targetPeripheral = nil
-            self.clearCharacteristics()
-            if let known = self.knownPeripheral {
-                self.connect(known)
+            if self.central == nil {
+                self.central = CBCentralManager(delegate: self, queue: .main)
             } else {
-                self.startScan()
+                self.beginScanOrReconnect()
             }
         }
         reconnectWorkItem = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0, execute: item)
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
     }
 
-    private func failAndDisconnect(_ message: String) {
-        pendingFailure = message
-        let peripheral = targetPeripheral
-        state = .failed(message)
-        if let peripheral = peripheral {
-            central?.cancelPeripheralConnection(peripheral)
+    private func failAndDisconnect(_ message: String, retry: Bool = false) {
+        guard let peripheral = targetPeripheral else { return }
+        central?.cancelPeripheralConnection(peripheral)
+        // Cancellation has no attempt token. Retire this manager so a late
+        // disconnect cannot tear down a new connection to the same UUID.
+        if retry {
+            central?.delegate = nil
+            central = nil
         }
+        resetSession()
+        if retry {
+            scheduleReconnect(message)
+        } else {
+            state = .failed(message)
+        }
+    }
+
+    private func armDeadline() {
+        deadlineWorkItem?.cancel()
+        deadlineWorkItem = nil
+        guard let deadline = link.deadline else { return }
+        let item = DispatchWorkItem { [weak self] in
+            guard let self, self.running, self.targetPeripheral != nil else { return }
+            switch self.link.timeout(now: self.now) {
+            case .disconnect:
+                self.failAndDisconnect("蓝牙连接或语音通信超时", retry: true)
+            case .retryCapabilities:
+                self.drainWrites()
+            case nil:
+                self.armDeadline()
+            }
+        }
+        deadlineWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(0, deadline - now), execute: item)
     }
 
     private func clearCharacteristics() {
@@ -244,26 +246,29 @@ final class XiaomiBluetoothBridge: NSObject {
         controlCharacteristic = nil
         modelCharacteristic = nil
         batteryCharacteristic = nil
-        hasRequestedCapabilities = false
         modelCheckCompleted = false
     }
 
-    private func resetSession() {
-        if streaming {
-            streaming = false
-            microphoneOpened = false
-            accumulator.reset()
-            pendingSync = nil
-            lastStopTime = Date()
-            delegate?.xiaomiBLE(self, didStopVoice: .remoteRelease)
-        }
-        streaming = false
-        microphoneOpened = false
+    private func resetAudio() {
         accumulator.reset()
         pendingSync = nil
+        decoder.reset()
+    }
+
+    private func resetSession() {
+        deadlineWorkItem?.cancel()
+        deadlineWorkItem = nil
+        targetPeripheral?.delegate = nil
+        targetPeripheral = nil
+        clearCharacteristics()
+        let id = link.sessionID
+        link.reset()
+        resetAudio()
         capabilities = nil
-        sessionID = 0
         decoder.lowNibbleFirst = false
+        if let id {
+            delegate?.xiaomiBLE(self, didStopVoice: .remoteRelease, sessionID: id)
+        }
     }
 
     private func isPlausibleName(_ name: String?) -> Bool {
@@ -296,24 +301,36 @@ final class XiaomiBluetoothBridge: NSObject {
               let audio = audioCharacteristic,
               let control = controlCharacteristic else { return }
         guard audio.isNotifying, control.isNotifying else { return }
-        guard !hasRequestedCapabilities else { return }
-        guard writeToTransmit(ATVVProtocol.getCapabilitiesV10) else { return }
-        hasRequestedCapabilities = true
+        guard link.requestCapabilities() else { return }
+        drainWrites()
     }
 
-    @discardableResult
-    private func writeToTransmit(_ data: Data) -> Bool {
-        guard let peripheral = targetPeripheral, let transmit = transmitCharacteristic else {
-            return false
+    private func drainWrites() {
+        guard let peripheral = targetPeripheral, let tx = transmitCharacteristic else { return }
+        while true {
+            guard let mode = XiaomiBLELink.WriteMode.select(
+                withoutResponse: tx.properties.contains(.writeWithoutResponse),
+                withResponse: tx.properties.contains(.write),
+                writable: peripheral.canSendWriteWithoutResponse
+            ) else {
+                failAndDisconnect("语音通道不可写")
+                return
+            }
+            guard let command = link.nextWrite(mode: mode, now: now) else { break }
+            let data: Data
+            switch command {
+            case .capabilities:
+                data = ATVVProtocol.getCapabilitiesV10
+            case .open:
+                guard let capabilities else { return }
+                data = ATVVProtocol.microphoneOpen(version: capabilities.version, codec: capabilities.selectedCodec)
+            case .close(let id):
+                guard let capabilities else { return }
+                data = ATVVProtocol.microphoneClose(version: capabilities.version, sessionID: id)
+            }
+            peripheral.writeValue(data, for: tx, type: mode == .acknowledged ? .withResponse : .withoutResponse)
         }
-        let type: CBCharacteristicWriteType
-        if transmit.properties.contains(.writeWithoutResponse), peripheral.canSendWriteWithoutResponse {
-            type = .withoutResponse
-        } else {
-            type = .withResponse
-        }
-        peripheral.writeValue(data, for: transmit, type: type)
-        return true
+        armDeadline()
     }
 
     private func handleControl(_ data: Data) {
@@ -321,29 +338,27 @@ final class XiaomiBluetoothBridge: NSObject {
         guard let command = bytes.first else { return }
         switch command {
         case 0x0B:
-            guard let parsed = ATVVCapabilities.parse(data) else { return }
+            guard let parsed = ATVVCapabilities.parse(data), link.acceptCapabilities() else { return }
+            armDeadline()
             capabilities = parsed
             guard ATVVProtocol.supportsAudio(sampleRate: parsed.sampleRate) else {
                 failAndDisconnect("设备不支持 16kHz 音频")
                 return
             }
             let name = deviceName.isEmpty ? "小米遥控器" : deviceName
-            if case .ready = state { return }
             state = .ready(name: name)
         case 0x04:
-            guard isReady else { return }
+            guard isReady, link.opened else { return }
             if bytes.count > 2, bytes[2] != 0x02 {
-                failAndDisconnect("仅支持 16kHz 语音")
+                if link.sessionID == nil { failAndDisconnect("仅支持 16kHz 语音") }
                 return
             }
-            let newSession: UInt8 = bytes.count > 3 ? bytes[3] : 0
-            sessionID = newSession
-            startStreaming(sessionID: newSession)
+            startStreaming(sessionID: bytes.count > 3 ? bytes[3] : nil)
         case 0x00:
             let reason = ATVVProtocol.voiceStopReason(for: bytes)
             stopStreaming(reason: reason)
         case 0x0A:
-            guard bytes.count >= 7 else { return }
+            guard link.opened, bytes.count >= 7 else { return }
             let rawPredictor = UInt16(bytes[4]) << 8 | UInt16(bytes[5])
             let predictor = Int(Int16(bitPattern: rawPredictor))
             let stepIndex = Int(bytes[6])
@@ -357,16 +372,13 @@ final class XiaomiBluetoothBridge: NSObject {
     }
 
     private func handleAudio(_ data: Data) {
-        guard running, targetPeripheral != nil, isReady else { return }
-        if !streaming {
-            if !microphoneOpened, let last = lastStopTime, Date().timeIntervalSince(last) < 0.3 {
-                return
-            }
-            startStreaming(sessionID: sessionID)
-        }
+        guard isReady, link.opened, !data.isEmpty else { return }
+        // Some remotes send audio before START. Keep the local ID stable.
+        if link.sessionID == nil { startStreaming(sessionID: nil) }
         let frameSize = capabilities?.frameSize ?? 120
         let frames = accumulator.append(data, frameSize: frameSize)
         for frame in frames {
+            guard link.sessionID != nil else { return }
             if let sync = pendingSync {
                 decoder.reset(predictor: sync.predictor, stepIndex: sync.stepIndex)
                 pendingSync = nil
@@ -379,25 +391,17 @@ final class XiaomiBluetoothBridge: NSObject {
         }
     }
 
-    private func startStreaming(sessionID: UInt8) {
+    private func startStreaming(sessionID: UInt8?) {
+        guard link.start(sessionID), let sessionID = link.sessionID else { return }
         accumulator.reset()
-        pendingSync = nil
         decoder.reset()
-        streaming = true
-        self.sessionID = sessionID
         delegate?.xiaomiBLE(self, didStartVoice: sessionID)
     }
 
     private func stopStreaming(reason: BluetoothVoiceStopReason) {
-        guard streaming else {
-            return
-        }
-        streaming = false
-        microphoneOpened = false
-        accumulator.reset()
-        pendingSync = nil
-        lastStopTime = Date()
-        delegate?.xiaomiBLE(self, didStopVoice: reason)
+        guard let id = link.remoteStop() else { return }
+        resetAudio()
+        delegate?.xiaomiBLE(self, didStopVoice: reason, sessionID: id)
     }
 
     private func handleModel(_ data: Data) {
@@ -448,13 +452,12 @@ final class XiaomiBluetoothBridge: NSObject {
     }
 
     private func handleWake() {
-        guard running, !isReady else { return }
-        reconnectWorkItem?.cancel()
-        reconnectWorkItem = nil
-        if let known = knownPeripheral {
-            connect(known)
+        guard running, !isReady, targetPeripheral == nil, reconnectWorkItem == nil else { return }
+        link = XiaomiBLELink()
+        if central == nil {
+            central = CBCentralManager(delegate: self, queue: .main)
         } else {
-            startScan()
+            beginScanOrReconnect()
         }
     }
 }
@@ -465,20 +468,19 @@ extension XiaomiBluetoothBridge: CBCentralManagerDelegate {
     private func resetForCentralUnavailable() {
         reconnectWorkItem?.cancel()
         reconnectWorkItem = nil
-        modelTimeoutWorkItem?.cancel()
-        modelTimeoutWorkItem = nil
-        central?.stopScan()
-        targetPeripheral = nil
-        clearCharacteristics()
+        if central?.state == .poweredOn {
+            central?.stopScan()
+            if let targetPeripheral { central?.cancelPeripheralConnection(targetPeripheral) }
+        }
         resetSession()
+        link = XiaomiBLELink()
     }
 
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
+        guard running, central === self.central else { return }
         switch central.state {
         case .poweredOn:
-            if running {
-                beginScanOrReconnect()
-            }
+            beginScanOrReconnect()
         case .unauthorized:
             resetForCentralUnavailable()
             state = .unavailable("蓝牙权限未授权")
@@ -504,13 +506,7 @@ extension XiaomiBluetoothBridge: CBCentralManagerDelegate {
         advertisementData: [String: Any],
         rssi RSSI: NSNumber
     ) {
-        guard running else { return }
-        switch state {
-        case .connecting, .discovering, .ready:
-            return
-        default:
-            break
-        }
+        guard running, self.central === central, state == .scanning else { return }
         let advertisedName = advertisementData[CBAdvertisementDataLocalNameKey] as? String
         let name = peripheral.name ?? advertisedName
         guard isPlausibleName(name) else { return }
@@ -518,19 +514,14 @@ extension XiaomiBluetoothBridge: CBCentralManagerDelegate {
     }
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
-        guard running, targetPeripheral?.identifier == peripheral.identifier else {
+        guard running, self.central === central, targetPeripheral === peripheral else {
             central.cancelPeripheralConnection(peripheral)
             return
         }
-        clearCharacteristics()
-        resetSession()
-        peripheral.delegate = self
-        if let name = peripheral.name, !name.isEmpty {
-            deviceName = name
-        }
-        hasRequestedCapabilities = false
-        modelCheckCompleted = false
-        pendingFailure = nil
+        guard state == .connecting else { return }
+        link.connected(now: now)
+        armDeadline()
+        if let name = peripheral.name, !name.isEmpty { deviceName = name }
         state = .discovering
         peripheral.discoverServices([
             CBUUID(string: ATVVProtocol.serviceUUID),
@@ -540,35 +531,39 @@ extension XiaomiBluetoothBridge: CBCentralManagerDelegate {
     }
 
     func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
-        guard running, targetPeripheral?.identifier == peripheral.identifier else { return }
-        targetPeripheral = nil
-        clearCharacteristics()
+        guard running, self.central === central, targetPeripheral === peripheral, state == .connecting else { return }
         resetSession()
-        scheduleReconnect()
+        scheduleReconnect("蓝牙连接失败")
     }
 
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
-        guard targetPeripheral?.identifier == peripheral.identifier else { return }
-        targetPeripheral = nil
-        clearCharacteristics()
+        guard running, self.central === central, targetPeripheral === peripheral else { return }
         resetSession()
-        if let failure = pendingFailure {
-            pendingFailure = nil
-            state = .failed(failure)
-            return
-        }
-        guard running else { return }
-        scheduleReconnect()
+        scheduleReconnect("蓝牙连接已断开")
     }
 }
 
 // MARK: - CBPeripheralDelegate
 
 extension XiaomiBluetoothBridge: CBPeripheralDelegate {
+    func peripheralIsReady(toSendWriteWithoutResponse peripheral: CBPeripheral) {
+        guard running, targetPeripheral === peripheral else { return }
+        drainWrites()
+    }
+
+    func peripheral(_ peripheral: CBPeripheral, didWriteValueFor characteristic: CBCharacteristic, error: Error?) {
+        guard running, targetPeripheral === peripheral, characteristic === transmitCharacteristic else { return }
+        guard link.acknowledge(success: error == nil) else {
+            failAndDisconnect("语音指令写入失败", retry: true)
+            return
+        }
+        drainWrites()
+    }
+
     func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
-        guard running, targetPeripheral?.identifier == peripheral.identifier else { return }
+        guard running, targetPeripheral === peripheral, state == .discovering else { return }
         guard error == nil else {
-            failAndDisconnect("发现服务失败")
+            failAndDisconnect("发现服务失败", retry: true)
             return
         }
         let services = peripheral.services ?? []
@@ -605,10 +600,12 @@ extension XiaomiBluetoothBridge: CBPeripheralDelegate {
         didDiscoverCharacteristicsFor service: CBService,
         error: Error?
     ) {
-        guard running, targetPeripheral?.identifier == peripheral.identifier else { return }
+        guard running, targetPeripheral === peripheral,
+              peripheral.services?.contains(where: { $0 === service }) == true,
+              state == .discovering || (isReady && service.uuid == CBUUID(string: "180F")) else { return }
         if error != nil {
             if service.uuid.uuidString.uppercased() == ATVVProtocol.serviceUUID.uppercased() {
-                failAndDisconnect("发现语音特征失败")
+                failAndDisconnect("发现语音特征失败", retry: true)
             } else if service.uuid.uuidString.uppercased() == "180A" {
                 modelCheckCompleted = true
                 tryStartATVV()
@@ -668,15 +665,13 @@ extension XiaomiBluetoothBridge: CBPeripheralDelegate {
         didUpdateNotificationStateFor characteristic: CBCharacteristic,
         error: Error?
     ) {
-        guard running, targetPeripheral?.identifier == peripheral.identifier else { return }
-        let uuid = characteristic.uuid.uuidString.uppercased()
-        if uuid == ATVVProtocol.audioUUID.uppercased() || uuid == ATVVProtocol.controlUUID.uppercased() {
-            if error != nil {
-                failAndDisconnect("订阅语音通道失败")
-                return
-            }
-            tryStartATVV()
+        guard running, targetPeripheral === peripheral,
+              characteristic === audioCharacteristic || characteristic === controlCharacteristic else { return }
+        guard error == nil, characteristic.isNotifying else {
+            failAndDisconnect("订阅语音通道失败", retry: true)
+            return
         }
+        tryStartATVV()
     }
 
     func peripheral(
@@ -684,25 +679,25 @@ extension XiaomiBluetoothBridge: CBPeripheralDelegate {
         didUpdateValueFor characteristic: CBCharacteristic,
         error: Error?
     ) {
-        guard running, targetPeripheral?.identifier == peripheral.identifier else { return }
-        let uuid = characteristic.uuid.uuidString.uppercased()
-        if error != nil {
-            if uuid == "2A24" {
-                modelTimeoutWorkItem?.cancel()
-                modelTimeoutWorkItem = nil
+        guard running, targetPeripheral === peripheral else { return }
+        if characteristic === modelCharacteristic {
+            guard !modelCheckCompleted, state == .discovering else { return }
+            modelTimeoutWorkItem?.cancel()
+            modelTimeoutWorkItem = nil
+            if error == nil, let value = characteristic.value {
+                handleModel(value)
+            } else {
                 modelCheckCompleted = true
                 tryStartATVV()
             }
             return
         }
-        guard let value = characteristic.value else { return }
-        if uuid == ATVVProtocol.controlUUID.uppercased() {
+        guard error == nil, let value = characteristic.value else { return }
+        if characteristic === controlCharacteristic {
             handleControl(value)
-        } else if uuid == ATVVProtocol.audioUUID.uppercased() {
+        } else if characteristic === audioCharacteristic {
             handleAudio(value)
-        } else if uuid == "2A24" {
-            handleModel(value)
-        } else if uuid == "2A19" {
+        } else if characteristic === batteryCharacteristic {
             let level = value.first.map { Int($0) }
             delegate?.xiaomiBLE(self, didUpdateBattery: level)
         }
