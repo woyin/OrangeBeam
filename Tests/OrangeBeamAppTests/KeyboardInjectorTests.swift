@@ -4,6 +4,160 @@ import Foundation
 import OrangeBeamCore
 
 func runKeyboardInjectorTests() {
+    runTest("xiaomi ignores stale voice reports after disconnect") {
+        let coordinator = XiaomiRemoteCoordinator(settings: .defaultSettings, recoveryURL: nil)
+        let monitor = XiaomiHIDMonitor()
+        var edges: [Bool] = []
+        coordinator.onVoiceKey = { edges.append($0) }
+        coordinator.updateVoiceMapping(voiceKeyMode: .function, voiceEnabled: true, functionTapEnabled: false)
+        coordinator.xiaomiMonitor(monitor, didChange: .waiting)
+        coordinator.xiaomiMonitorVoiceKey(monitor, pressed: true)
+        checkEqual(edges, [])
+    }
+
+    runTest("xiaomi permissions, mapping failure and Fn fallback") {
+        final class Monitor: XiaomiMonitoring {
+            weak var delegate: XiaomiHIDMonitorDelegate?
+            var isRunning = false
+            var isConnected = false
+            var seizeEnabled = false
+            let source = XiaomiHIDMonitor()
+            func start() {
+                isRunning = true
+                isConnected = true
+                delegate?.xiaomiMonitor(source, didChange: .connected(name: "fixture"))
+            }
+            func stop() {
+                isRunning = false
+                isConnected = false
+                delegate?.xiaomiMonitor(source, didChange: .stopped)
+            }
+            func setSeizeEnabled(_ enabled: Bool) { seizeEnabled = enabled }
+        }
+        final class Mapping: XiaomiMapping {
+            var succeeds = true
+            var requests: [[Bool]] = []
+            var restores = 0
+            func recoverLeftovers() {}
+            func restore() { restores += 1 }
+            func apply(customMappingEnabled: Bool, voiceMappingEnabled: Bool, voiceKeyMode: VoiceKeyMode, functionTapEnabled: Bool) -> Bool {
+                requests.append([customMappingEnabled, voiceMappingEnabled, voiceKeyMode == .function, functionTapEnabled])
+                return succeeds
+            }
+        }
+        final class Injector: XiaomiInjecting {
+            var events: [String] = []
+            func perform(_ action: RemoteAction) { events.append("fire") }
+            func beginHold(_ action: RemoteAction) -> RemoteHoldableKey? {
+                events.append("down")
+                return action.holdableKey
+            }
+            func endHold(_ key: RemoteHoldableKey) { events.append("up") }
+        }
+        let monitor = Monitor(), mapping = Mapping(), injector = Injector()
+        var input = false, access = false
+        var queries = 0
+        var time = 0.0
+        var settings = XiaomiRemoteSettings.defaultSettings
+        settings.profile.setBinding(ButtonBinding(single: .init(kind: .arrowUp), holdMode: .singleHold), for: .up)
+        let remote = XiaomiRemoteCoordinator(settings: settings, monitor: monitor, mappingManager: mapping, injector: injector, uptime: { time }) {
+            queries += 1
+            return (input, access)
+        }
+        var edges: [Bool] = []
+        remote.onVoiceKey = { edges.append($0) }
+        remote.start()
+        check(!monitor.isRunning && !monitor.seizeEnabled && mapping.requests.isEmpty)
+        input = true
+        time += 1
+        remote.refreshPermissionState()
+        check(monitor.isRunning && !monitor.seizeEnabled && mapping.requests.isEmpty)
+        remote.updateVoiceMapping(voiceKeyMode: .function, voiceEnabled: true, functionTapEnabled: false)
+        checkEqual(mapping.requests.last, [false, true, true, false])
+        check(!monitor.seizeEnabled)
+        access = true
+        time += 1
+        remote.refreshPermissionState()
+        check(monitor.seizeEnabled)
+        remote.xiaomiMonitor(monitor.source, didPress: .up)
+        monitor.isConnected = false
+        remote.xiaomiMonitor(monitor.source, didChange: .waiting)
+        remote.xiaomiMonitor(monitor.source, didPress: .up)
+        remote.xiaomiMonitor(monitor.source, didRelease: .up)
+        checkEqual(injector.events, ["down", "up"])
+        monitor.start()
+        remote.xiaomiMonitor(monitor.source, didPress: .up)
+        remote.xiaomiMonitor(monitor.source, didRelease: .up)
+        checkEqual(injector.events, ["down", "up", "down", "up"])
+        let count = queries
+        for _ in 0..<10 { _ = remote.statusText; _ = remote.shortStatusText }
+        checkEqual(queries, count)
+        time += 1
+        remote.refreshPermissionState()
+        for _ in 0..<10 { remote.refreshPermissionState() }
+        checkEqual(queries, count + 1)
+        checkEqual(mapping.requests.count, 3)
+        remote.xiaomiMonitorVoiceKey(monitor.source, pressed: true)
+        remote.xiaomiMonitorVoiceKey(monitor.source, pressed: true)
+        access = false
+        time += 1
+        remote.refreshPermissionState()
+        check(!monitor.seizeEnabled && mapping.restores > 0)
+        checkEqual(edges, [true, false])
+        access = true
+        time += 1
+        remote.refreshPermissionState()
+        check(monitor.seizeEnabled)
+        remote.xiaomiMonitor(monitor.source, didPress: .up)
+        let beforeRevoke = mapping.restores
+        input = false
+        time += 1
+        remote.refreshPermissionState()
+        check(!monitor.isRunning && !monitor.seizeEnabled)
+        checkEqual(mapping.restores, beforeRevoke + 1)
+        checkEqual(injector.events, ["down", "up", "down", "up", "down", "up"])
+        input = true
+        time += 1
+        remote.refreshPermissionState()
+        check(monitor.isRunning && monitor.seizeEnabled)
+        mapping.succeeds = false
+        let restores = mapping.restores
+        remote.updateVoiceMapping(voiceKeyMode: .function, voiceEnabled: true, functionTapEnabled: true)
+        check(!monitor.seizeEnabled && mapping.restores > restores)
+        checkEqual(remote.shortStatusText, "映射失败")
+        input = false
+        time += 1
+        remote.refreshPermissionState()
+        check(!monitor.isRunning && !monitor.seizeEnabled)
+        remote.stop()
+    }
+
+    runTest("xiaomi paired HID reports preserve rapid taps and reset on disconnect") {
+        var reports = XiaomiReportFilter()
+        let up: Set<UInt16> = [XiaomiButton.up.hidUsage]
+        check(reports.accept(up, from: .manager, at: 1))
+        check(reports.accept([], from: .manager, at: 2))
+        check(!reports.accept(up, from: .device, at: 3))
+        check(!reports.accept([], from: .device, at: 4))
+        check(reports.accept(up, from: .manager, at: 5))
+        reports = XiaomiReportFilter()
+        check(reports.accept(up, from: .device, at: 6))
+        check(reports.accept([], from: .manager, at: 7))
+        check(reports.accept(up, from: .manager, at: 8))
+    }
+
+    runTest("panel selection rules") {
+        checkEqual(ControlPanelSpeed.segmentIndex(for: .full100), 3)
+        checkEqual(ControlPanelSpeed.preset(forSegment: 4, customPercent: -1), .custom(clampSpeedPercent(-1)))
+        let sources = [VoiceInputSource(id: "a", name: "A")]
+        checkEqual(VoicePanelSelection.index(for: "a", in: sources), 1)
+        checkEqual(VoicePanelSelection.index(for: "missing", in: sources), 0)
+        checkEqual(VoicePanelSelection.index(for: nil, in: sources), 0)
+        check(!XiaomiMappingSelection.isValid(.customShortcut, shortcut: nil, appBundleID: "app"))
+        check(!XiaomiMappingSelection.isValid(.openApplication, shortcut: nil, appBundleID: nil))
+        check(XiaomiMappingSelection.isValid(.escape, shortcut: nil, appBundleID: nil))
+    }
+
     runTest("keyboardInjector.planMapping") {
         checkEqual(remoteActionPlan(for: RemoteAction(kind: .escape)), .keyShortcut(RemoteKeyShortcut(keyCode: 53, modifierFlagsRawValue: 0, keyLabel: "Esc")))
         checkEqual(remoteActionPlan(for: RemoteAction(kind: .commandCopy)), .keyShortcut(RemoteKeyShortcut(keyCode: 8, modifierFlagsRawValue: RemoteModifier.command, keyLabel: "C")))

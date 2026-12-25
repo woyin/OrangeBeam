@@ -28,16 +28,17 @@ private let xiaomiDeviceRemovedCallback: IOHIDDeviceCallback = { context, _, _, 
     monitor.handleDeviceRemoved(device)
 }
 
-private let xiaomiInputReportCallback: IOHIDReportCallback = { context, _, _, _, reportID, report, reportLength in
-    guard let context else { return }
+private let xiaomiInputReportCallback: IOHIDReportCallback = { context, result, sender, _, reportID, report, reportLength in
+    guard result == kIOReturnSuccess, let context else { return }
     let monitor = Unmanaged<XiaomiHIDMonitor>.fromOpaque(context).takeUnretainedValue()
-    monitor.handleInputReport(reportID: reportID, report: report, length: Int(reportLength))
+    guard monitor.matches(sender) else { return }
+    monitor.handleInputReport(source: .manager, reportID: reportID, report: report, length: Int(reportLength))
 }
 
-private let xiaomiDeviceInputReportCallback: IOHIDReportCallback = { context, _, _, _, reportID, report, reportLength in
-    guard let context else { return }
+private let xiaomiDeviceInputReportCallback: IOHIDReportCallback = { context, result, _, _, reportID, report, reportLength in
+    guard result == kIOReturnSuccess, let context else { return }
     let registration = Unmanaged<XiaomiDeviceRegistration>.fromOpaque(context).takeUnretainedValue()
-    registration.monitor?.handleInputReport(reportID: reportID, report: report, length: Int(reportLength))
+    registration.monitor?.handleInputReport(source: .device, reportID: reportID, report: report, length: Int(reportLength))
 }
 
 /// Keeps the device-level report buffer alive for as long as the device is
@@ -70,6 +71,7 @@ private final class XiaomiDeviceRegistration {
     }
 
     func unregister(from device: IOHIDDevice) {
+        monitor = nil
         IOHIDDeviceRegisterInputReportCallback(device, buffer, length, nil, Unmanaged.passUnretained(self).toOpaque())
         IOHIDDeviceUnscheduleFromRunLoop(device, loop, CFRunLoopMode.commonModes.rawValue)
     }
@@ -77,9 +79,42 @@ private final class XiaomiDeviceRegistration {
     deinit { buffer.deallocate() }
 }
 
-final class XiaomiHIDMonitor {
+protocol XiaomiMonitoring: AnyObject {
+    var delegate: XiaomiHIDMonitorDelegate? { get set }
+    var isRunning: Bool { get }
+    var isConnected: Bool { get }
+    var seizeEnabled: Bool { get }
+    func setSeizeEnabled(_ enabled: Bool)
+    func start()
+    func stop()
+}
+
+/// Pair equivalent reports across callbacks, even when a release arrives
+/// before the second copy of a press. Same-path taps are never debounced.
+struct XiaomiReportFilter {
+    enum Source { case manager, device }
+    private var leading: Source?
+    private var pending: [(usages: Set<UInt16>, time: UInt64)] = []
+
+    mutating func accept(_ usages: Set<UInt16>, from source: Source, at now: UInt64) -> Bool {
+        pending.removeAll { now &- $0.time >= 50_000_000 }
+        if leading != source {
+            if let index = pending.firstIndex(where: { $0.usages == usages }) {
+                pending.removeFirst(index + 1)
+                return false
+            }
+            pending.removeAll()
+            leading = source
+        }
+        if pending.count >= 32 { pending.removeFirst() }
+        pending.append((usages, now))
+        return true
+    }
+}
+
+final class XiaomiHIDMonitor: XiaomiMonitoring {
     weak var delegate: XiaomiHIDMonitorDelegate?
-    var seizeEnabled: Bool
+    private(set) var seizeEnabled: Bool
 
     private var manager: IOHIDManager?
     private var device: IOHIDDevice?
@@ -87,7 +122,7 @@ final class XiaomiHIDMonitor {
     private var running = false
     private var activeUsages: Set<UInt16> = []
     private var state: XiaomiHIDConnectionState = .stopped
-    private var lastReport: (reportID: UInt32, data: Data, time: UInt64)?
+    private var reports = XiaomiReportFilter()
     private var receivedReport = false
 
     init() {
@@ -161,8 +196,6 @@ final class XiaomiHIDMonitor {
     func stop() {
         running = false
         closeDevice()
-        activeUsages = []
-        lastReport = nil
         teardown()
         updateState(.stopped)
     }
@@ -170,10 +203,19 @@ final class XiaomiHIDMonitor {
     func setSeizeEnabled(_ enabled: Bool) {
         guard seizeEnabled != enabled else { return }
         seizeEnabled = enabled
-        if running {
-            stop()
-            start()
+        // Reopen only this device. Restarting the manager here would cause
+        // another connection callback and recursively reapply the mapping.
+        if running, let device {
+            closeDevice()
+            openDevice(device)
         }
+    }
+
+    fileprivate func matches(_ sender: UnsafeMutableRawPointer?) -> Bool {
+        guard let device, let sender else { return false }
+        if sender == Unmanaged.passUnretained(device).toOpaque() { return true }
+        guard let manager else { return false }
+        return sender == Unmanaged.passUnretained(manager).toOpaque()
     }
 
     fileprivate func handleDeviceMatched(_ device: IOHIDDevice) {
@@ -182,10 +224,18 @@ final class XiaomiHIDMonitor {
         // report the same device during startup. Re-opening it would tear down
         // a registration that is already delivering reports.
         if let current = self.device, CFEqual(current, device) { return }
-        closeDevice()
+        if self.device != nil {
+            closeDevice()
+            updateState(.waiting)
+        }
+        openDevice(device)
+    }
+
+    private func openDevice(_ device: IOHIDDevice) {
         var result = IOHIDDeviceOpen(device, IOOptionBits(seizeEnabled ? kIOHIDOptionsTypeSeizeDevice : kIOHIDOptionsTypeNone))
         if result != kIOReturnSuccess && seizeEnabled {
             logStandardError("XIAOMI HID seize failed: \(result); retrying without seize")
+            seizeEnabled = false
             result = IOHIDDeviceOpen(device, IOOptionBits(kIOHIDOptionsTypeNone))
         }
         guard result == kIOReturnSuccess else {
@@ -195,8 +245,6 @@ final class XiaomiHIDMonitor {
         }
         logStandardError("XIAOMI HID device opened seize=\(seizeEnabled) result=\(result)")
         self.device = device
-        activeUsages = []
-        lastReport = nil
         receivedReport = false
         let registration = XiaomiDeviceRegistration(monitor: self, device: device, loop: CFRunLoopGetMain())
         self.deviceRegistration = registration
@@ -205,58 +253,47 @@ final class XiaomiHIDMonitor {
         // on macOS 27.
         registration.register(on: device)
         let name = (IOHIDDeviceGetProperty(device, kIOHIDProductKey as CFString) as? String) ?? "小米遥控器"
-        updateState(.connected(name: name))
+        if !isConnected { updateState(.connected(name: name)) }
     }
 
     fileprivate func handleDeviceRemoved(_ device: IOHIDDevice) {
         guard let current = self.device, CFEqual(current, device) else { return }
         closeDevice()
-        activeUsages = []
-        lastReport = nil
         if running {
             updateState(.waiting)
         }
     }
 
-    fileprivate func handleInputReport(reportID: UInt32, report: UnsafeMutablePointer<UInt8>, length: Int) {
-        guard running, length > 0 else { return }
+    fileprivate func handleInputReport(source: XiaomiReportFilter.Source, reportID: UInt32, report: UnsafeMutablePointer<UInt8>, length: Int) {
+        guard running, isConnected, device != nil, length > 0 else { return }
         let data = Data(bytes: report, count: length)
-        let now = DispatchTime.now().uptimeNanoseconds
-        if let last = lastReport, last.reportID == reportID, last.data == data, now &- last.time < 50_000_000 {
-            return
-        }
-        lastReport = (reportID, data, now)
+        guard var usages = RemoteHIDReportParser.usages(reportID: reportID, data: data) else { return }
+        if usages.remove(XiaomiVoiceUsage.letterI) != nil { usages.insert(XiaomiVoiceUsage.f5) }
+        guard reports.accept(usages, from: source, at: DispatchTime.now().uptimeNanoseconds) else { return }
         if !receivedReport {
             receivedReport = true
             logStandardError("XIAOMI HID first report received id=\(reportID) length=\(length)")
         }
-        guard let usages = RemoteHIDReportParser.usages(reportID: reportID, data: data) else { return }
         let pressed = usages.subtracting(activeUsages)
         let released = activeUsages.subtracting(usages)
         activeUsages = usages
         guard !pressed.isEmpty || !released.isEmpty else { return }
 
-        let deliver = { [weak self] in
-            guard let self else { return }
-            for usage in pressed.sorted() {
-                if XiaomiVoiceUsage.isVoiceUsage(usage) {
-                    self.delegate?.xiaomiMonitorVoiceKey(self, pressed: true)
-                } else if let button = XiaomiButton.usageMap[usage] {
-                    self.delegate?.xiaomiMonitor(self, didPress: button)
-                }
-            }
-            for usage in released.sorted() {
-                if XiaomiVoiceUsage.isVoiceUsage(usage) {
-                    self.delegate?.xiaomiMonitorVoiceKey(self, pressed: false)
-                } else if let button = XiaomiButton.usageMap[usage] {
-                    self.delegate?.xiaomiMonitor(self, didRelease: button)
-                }
+        // Both registrations use the main run loop. Deliver synchronously so
+        // no queued edge can outlive the registration that produced it.
+        for usage in pressed.sorted() {
+            if XiaomiVoiceUsage.isVoiceUsage(usage) {
+                delegate?.xiaomiMonitorVoiceKey(self, pressed: true)
+            } else if let button = XiaomiButton.usageMap[usage] {
+                delegate?.xiaomiMonitor(self, didPress: button)
             }
         }
-        if Thread.isMainThread {
-            deliver()
-        } else {
-            DispatchQueue.main.async(execute: deliver)
+        for usage in released.sorted() {
+            if XiaomiVoiceUsage.isVoiceUsage(usage) {
+                delegate?.xiaomiMonitorVoiceKey(self, pressed: false)
+            } else if let button = XiaomiButton.usageMap[usage] {
+                delegate?.xiaomiMonitor(self, didRelease: button)
+            }
         }
     }
 
@@ -274,6 +311,8 @@ final class XiaomiHIDMonitor {
     }
 
     private func closeDevice() {
+        activeUsages.removeAll()
+        reports = XiaomiReportFilter()
         guard let device else { return }
         deviceRegistration?.unregister(from: device)
         deviceRegistration = nil

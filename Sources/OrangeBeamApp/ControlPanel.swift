@@ -820,7 +820,7 @@ final class ControlPanel: NSObject {
             customPercent = clampSpeedPercent(percent)
         }
         speedSlider.doubleValue = Double(customPercent)
-        speedSegment.selectedSegment = Self.segmentIndex(for: preset)
+        speedSegment.selectedSegment = ControlPanelSpeed.segmentIndex(for: preset)
         updateSpeedValue(customPercent)
         window.title = orangeBeamAppName()
     }
@@ -1107,7 +1107,7 @@ final class ControlPanel: NSObject {
 
     @objc private func speedSegmentChanged(_ sender: NSSegmentedControl) {
         let index = sender.selectedSegment
-        if index == Self.speedChoices.count {
+        if index == ControlPanelSpeed.speedChoices.count {
             let percent = sliderPercent(speedSlider.doubleValue)
             speedSlider.doubleValue = Double(percent)
             customPercent = percent
@@ -1117,7 +1117,7 @@ final class ControlPanel: NSObject {
             // Keep the slider where the presenter left it for a later switch back.
             speedSlider.doubleValue = Double(customPercent)
             updateSpeedValue(customPercent)
-            sendSpeed(Self.preset(forSegment: index, customPercent: customPercent), debounce: false)
+            sendSpeed(ControlPanelSpeed.preset(forSegment: index, customPercent: customPercent), debounce: false)
         }
     }
 
@@ -1127,8 +1127,8 @@ final class ControlPanel: NSObject {
             sender.doubleValue = Double(percent)
         }
         customPercent = percent
-        if speedSegment.selectedSegment != Self.speedChoices.count {
-            speedSegment.selectedSegment = Self.speedChoices.count
+        if speedSegment.selectedSegment != ControlPanelSpeed.speedChoices.count {
+            speedSegment.selectedSegment = ControlPanelSpeed.speedChoices.count
         }
         updateSpeedValue(percent)
         // Dragging is continuous; only the settled value reaches the device.
@@ -1199,13 +1199,16 @@ final class ControlPanel: NSObject {
         }
     }
 
-    private static let speedChoices: [PointerSpeedPreset] = [.slow25, .half50, .medium75, .default]
+}
 
-    private static func segmentIndex(for preset: PointerSpeedPreset) -> Int {
+enum ControlPanelSpeed {
+    static let speedChoices: [PointerSpeedPreset] = [.slow25, .half50, .medium75, .default]
+
+    static func segmentIndex(for preset: PointerSpeedPreset) -> Int {
         speedChoices.firstIndex(of: preset == .full100 ? .default : preset) ?? speedChoices.count
     }
 
-    private static func preset(forSegment index: Int, customPercent: Int) -> PointerSpeedPreset {
+    static func preset(forSegment index: Int, customPercent: Int) -> PointerSpeedPreset {
         speedChoices.indices.contains(index) ? speedChoices[index] : .custom(clampSpeedPercent(customPercent))
     }
 }

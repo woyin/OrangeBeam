@@ -11,6 +11,13 @@ protocol VoicePanelDelegate: AnyObject {
 
 private let VOICE_PANEL_WIDTH: CGFloat = 440.0
 
+enum VoicePanelSelection {
+    static func index(for id: String?, in sources: [VoiceInputSource]) -> Int {
+        guard let id, !id.isEmpty, let index = sources.firstIndex(where: { $0.id == id }) else { return 0 }
+        return index + 1
+    }
+}
+
 private func voicePanelLabel(_ text: String) -> NSTextField {
     NSTextField(labelWithString: text)
 }
@@ -211,13 +218,7 @@ final class VoicePanelView: NSView {
         }
         refreshDevicePopup(selectedUID: settings.driverMode == .bundled ? nil : settings.deviceUID)
 
-        if settings.targetInputSourceID.isEmpty {
-            inputSourcePopup.selectItem(at: 0)
-        } else if let index = inputSources.firstIndex(where: { $0.id == settings.targetInputSourceID }) {
-            inputSourcePopup.selectItem(at: index + 1)
-        } else {
-            inputSourcePopup.selectItem(at: 0)
-        }
+        inputSourcePopup.selectItem(at: VoicePanelSelection.index(for: settings.targetInputSourceID, in: inputSources))
     }
 
     func setStatus(_ text: String) {
@@ -296,13 +297,7 @@ final class VoicePanelView: NSView {
         for source in sources {
             inputSourcePopup.addItem(withTitle: source.name)
         }
-        if let selectedID,
-           !selectedID.isEmpty,
-           let index = sources.firstIndex(where: { $0.id == selectedID }) {
-            inputSourcePopup.selectItem(at: index + 1)
-        } else {
-            inputSourcePopup.selectItem(at: 0)
-        }
+        inputSourcePopup.selectItem(at: VoicePanelSelection.index(for: selectedID, in: sources))
     }
 
     // MARK: - Actions

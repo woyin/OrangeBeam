@@ -41,6 +41,19 @@ private func mappingDrawText(
     )
 }
 
+enum XiaomiMappingSelection {
+    static func isValid(_ kind: RemoteActionKind, shortcut: RemoteKeyShortcut?, appBundleID: String?) -> Bool {
+        switch kind {
+        case .customShortcut:
+            return shortcut != nil
+        case .openApplication:
+            return appBundleID != nil
+        default:
+            return true
+        }
+    }
+}
+
 private func mappingActionSummary(_ action: RemoteAction) -> String {
     switch action.kind {
     case .disabled:
@@ -971,14 +984,7 @@ final class XiaomiActionEditorSheetController: NSObject, NSTableViewDataSource, 
     }
 
     private var isCurrentSelectionValid: Bool {
-        switch selectedActionKind {
-        case .customShortcut:
-            return shortcut != nil
-        case .openApplication:
-            return appBundleID != nil
-        default:
-            return true
-        }
+        XiaomiMappingSelection.isValid(selectedActionKind, shortcut: shortcut, appBundleID: appBundleID)
     }
 
     private func currentAction() -> RemoteAction {

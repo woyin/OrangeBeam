@@ -6,14 +6,35 @@ protocol XiaomiRemoteCoordinatorDelegate: AnyObject {
     func xiaomiCoordinator(_ coordinator: XiaomiRemoteCoordinator, didChangeConnection connected: Bool)
 }
 
+protocol XiaomiInjecting {
+    func perform(_ action: RemoteAction)
+    func beginHold(_ action: RemoteAction) -> RemoteHoldableKey?
+    func endHold(_ key: RemoteHoldableKey)
+}
+
+extension KeyboardInjector: XiaomiInjecting {}
+
+protocol XiaomiMapping {
+    func apply(customMappingEnabled: Bool, voiceMappingEnabled: Bool, voiceKeyMode: VoiceKeyMode, functionTapEnabled: Bool) -> Bool
+    func restore()
+    func recoverLeftovers()
+}
+
+extension XiaomiHIDMappingManager: XiaomiMapping {}
+
 final class XiaomiRemoteCoordinator: NSObject, XiaomiHIDMonitorDelegate {
     weak var delegate: XiaomiRemoteCoordinatorDelegate?
     var onVoiceKey: ((Bool) -> Void)?
     private(set) var settings: XiaomiRemoteSettings
 
-    private let monitor = XiaomiHIDMonitor()
-    private let injector = KeyboardInjector()
-    private let mappingManager: XiaomiHIDMappingManager
+    private let monitor: XiaomiMonitoring
+    private let permissions: () -> (input: Bool, accessibility: Bool)
+    private let uptime: () -> Double
+    private var nextRefresh = 0.0
+    private var pendingRefresh: DispatchWorkItem?
+    private var voicePressed = false
+    private let injector: XiaomiInjecting
+    private let mappingManager: XiaomiMapping
     private var engine = ButtonGestureEngine()
     private var heldKeys: [XiaomiButton: RemoteHoldableKey] = [:]
 
@@ -32,11 +53,24 @@ final class XiaomiRemoteCoordinator: NSObject, XiaomiHIDMonitorDelegate {
     private var lastAccessibilityGranted = false
     private let debugInput = ProcessInfo.processInfo.environment["ORANGE_BEAM_DEBUG_INPUT"] == "1"
 
-    init(settings: XiaomiRemoteSettings, recoveryURL: URL?) {
+    convenience init(settings: XiaomiRemoteSettings, recoveryURL: URL?) {
+        self.init(settings: settings, monitor: XiaomiHIDMonitor(), mappingManager: XiaomiHIDMappingManager(recoveryURL: recoveryURL)) {
+            (inputMonitoringGranted(), KeyboardInjector.hasAccessibilityPermission())
+        }
+    }
+
+    init(settings: XiaomiRemoteSettings, monitor: XiaomiMonitoring, mappingManager: XiaomiMapping,
+         injector: XiaomiInjecting = KeyboardInjector(),
+         uptime: @escaping () -> Double = { ProcessInfo.processInfo.systemUptime },
+         permissions: @escaping () -> (input: Bool, accessibility: Bool)) {
         var normalized = settings
         normalized.profile = settings.profile.normalized()
         self.settings = normalized
-        self.mappingManager = XiaomiHIDMappingManager(recoveryURL: recoveryURL)
+        self.injector = injector
+        self.monitor = monitor
+        self.mappingManager = mappingManager
+        self.permissions = permissions
+        self.uptime = uptime
         super.init()
         monitor.delegate = self
     }
@@ -61,24 +95,19 @@ final class XiaomiRemoteCoordinator: NSObject, XiaomiHIDMonitorDelegate {
     func start() {
         guard featureEnabled, !started else { return }
         started = true
-        monitor.delegate = self
         mappingManager.recoverLeftovers()
-        lastInputMonitoringGranted = inputMonitoringGranted()
-        lastAccessibilityGranted = KeyboardInjector.hasAccessibilityPermission()
-        applyMapping()
-        monitor.seizeEnabled = settings.enabled
-        monitor.start()
+        reconcilePermissions(forceMapping: false)
         notifyStatus()
     }
 
     func stop() {
         guard started else { return }
         started = false
+        pendingRefresh?.cancel()
+        pendingRefresh = nil
+        nextRefresh = 0
         monitor.stop()
-        process(engine.reset())
-        releaseAllHolds()
-        mappingManager.restore()
-        mappingApplied = false
+        releaseMapping()
         notifyStatus()
     }
 
@@ -87,17 +116,8 @@ final class XiaomiRemoteCoordinator: NSObject, XiaomiHIDMonitorDelegate {
         var normalized = settings
         normalized.profile = settings.profile.normalized()
         self.settings = normalized
-        guard featureEnabled, started else {
-            notifyStatus()
-            return
-        }
-        monitor.setSeizeEnabled(self.settings.enabled)
-        if oldEnabled != self.settings.enabled {
-            applyMapping()
-        }
-        if !self.settings.enabled {
-            process(engine.reset())
-            releaseAllHolds()
+        if started && oldEnabled != settings.enabled {
+            reconcilePermissions(forceMapping: true)
         }
         notifyStatus()
     }
@@ -109,8 +129,8 @@ final class XiaomiRemoteCoordinator: NSObject, XiaomiHIDMonitorDelegate {
         self.voiceKeyMode = voiceKeyMode
         self.voiceEnabled = voiceEnabled
         self.functionTapEnabled = functionTapEnabled
-        if changed {
-            applyMapping()
+        if changed && started {
+            reconcilePermissions(forceMapping: true)
         }
         notifyStatus()
     }
@@ -124,28 +144,51 @@ final class XiaomiRemoteCoordinator: NSObject, XiaomiHIDMonitorDelegate {
     /// stopped until the whole app is restarted.
     func refreshPermissionState() {
         guard started else { return }
-        let inputGranted = inputMonitoringGranted()
-        let accessibilityGranted = KeyboardInjector.hasAccessibilityPermission()
-        let permissionsChanged = inputGranted != lastInputMonitoringGranted ||
-            accessibilityGranted != lastAccessibilityGranted
-        lastInputMonitoringGranted = inputGranted
-        lastAccessibilityGranted = accessibilityGranted
-        if inputGranted && !monitor.isRunning && (settings.enabled || voiceEnabled) {
-            monitor.start()
+        // Activation and panel refresh can request the same TCC checks in
+        // one turn. Keep a trailing check so a real revocation is never lost.
+        let time = now
+        if time < nextRefresh {
+            guard pendingRefresh == nil else { return }
+            let work = DispatchWorkItem { [weak self] in
+                self?.pendingRefresh = nil
+                self?.refreshPermissionState()
+            }
+            pendingRefresh = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + (nextRefresh - time), execute: work)
+            return
         }
-        // The merged HID table can be partially rejected while Accessibility
-        // is still missing. Re-apply once the user grants it.
-        if permissionsChanged && accessibilityGranted && monitor.isConnected && settings.enabled {
+        pendingRefresh?.cancel()
+        pendingRefresh = nil
+        nextRefresh = time + 0.25
+        if reconcilePermissions(forceMapping: false) { notifyStatus() }
+    }
+
+    @discardableResult
+    private func reconcilePermissions(forceMapping: Bool) -> Bool {
+        let current = permissions()
+        let changed = current != (lastInputMonitoringGranted, lastAccessibilityGranted)
+        lastInputMonitoringGranted = current.input
+        lastAccessibilityGranted = current.accessibility
+        guard current.input else {
+            if !changed, case .failed = connectionState { return false }
+            if monitor.isRunning { monitor.stop() }
+            releaseMapping()
+            connectionState = .failed("输入监控未授权 · 请在「系统」页授权")
+            return changed
+        }
+        if !monitor.isRunning {
+            monitor.start()
+        } else if monitor.isConnected && (changed || forceMapping) {
             applyMapping()
         }
-        notifyStatus()
+        return changed || forceMapping
     }
 
     var statusText: String {
         if !featureEnabled { return "已停用" }
         switch connectionState {
         case .connected:
-            if settings.enabled && !KeyboardInjector.hasAccessibilityPermission() {
+            if needsAccessibility && !lastAccessibilityGranted {
                 return "已连接 · 需在「系统」页授予\(accessibilityPermissionDisplayName)"
             }
             if settings.enabled && !mappingApplied {
@@ -169,7 +212,7 @@ final class XiaomiRemoteCoordinator: NSObject, XiaomiHIDMonitorDelegate {
         if !featureEnabled { return "已停用" }
         switch connectionState {
         case .connected:
-            if settings.enabled && !KeyboardInjector.hasAccessibilityPermission() {
+            if needsAccessibility && !lastAccessibilityGranted {
                 return "需授权"
             }
             if (settings.enabled || voiceEnabled) && !mappingApplied {
@@ -188,24 +231,47 @@ final class XiaomiRemoteCoordinator: NSObject, XiaomiHIDMonitorDelegate {
 
     // MARK: - Mapping
 
+    private var needsAccessibility: Bool {
+        settings.enabled || (voiceEnabled && (voiceKeyMode.requiresAccessibility || functionTapEnabled))
+    }
+
+    private var acceptsButtons: Bool {
+        started && monitor.isConnected && settings.enabled && mappingApplied && monitor.seizeEnabled
+    }
+
     private func applyMapping() {
-        guard featureEnabled, started else {
-            mappingApplied = false
-            return
-        }
-        // Writing the merged table without Input Monitoring is silently dropped
-        // by macOS 15+ and can leave the remote with neither native nor app
-        // mappings. Wait until the permission is actually granted.
-        if settings.enabled && (!inputMonitoringGranted() || !KeyboardInjector.hasAccessibilityPermission()) {
-            mappingApplied = false
-            return
-        }
+        let custom = settings.enabled && lastAccessibilityGranted
+        let voice = voiceEnabled && (lastAccessibilityGranted || (voiceKeyMode == .function && !functionTapEnabled))
+        // Restore the previous table before replacing it. A failed write may
+        // otherwise roll back to our old mapping and clear its recovery file.
+        releaseMapping()
+        guard started, monitor.isConnected, lastInputMonitoringGranted, custom || voice else { return }
         mappingApplied = mappingManager.apply(
-            customMappingEnabled: settings.enabled,
-            voiceMappingEnabled: voiceEnabled,
+            customMappingEnabled: custom,
+            voiceMappingEnabled: voice,
             voiceKeyMode: voiceKeyMode,
             functionTapEnabled: functionTapEnabled
         )
+        guard mappingApplied else {
+            mappingManager.restore()
+            return
+        }
+        monitor.setSeizeEnabled(custom)
+        if custom && !monitor.seizeEnabled { releaseMapping() }
+    }
+
+    private func releaseMapping() {
+        let restore = mappingApplied
+        mappingApplied = false
+        tickToken += 1
+        process(engine.reset())
+        releaseAllHolds()
+        if voicePressed {
+            voicePressed = false
+            onVoiceKey?(false)
+        }
+        monitor.setSeizeEnabled(false)
+        if restore { mappingManager.restore() }
     }
 
     private var timing: GestureTiming {
@@ -218,29 +284,34 @@ final class XiaomiRemoteCoordinator: NSObject, XiaomiHIDMonitorDelegate {
         )
     }
 
-    private var now: Double {
-        ProcessInfo.processInfo.systemUptime
-    }
+    private var now: Double { uptime() }
 
     // MARK: - XiaomiHIDMonitorDelegate
 
-    func xiaomiMonitor(_ monitor: XiaomiHIDMonitor, didChange state: XiaomiHIDConnectionState) {
+    func xiaomiMonitor(_: XiaomiHIDMonitor, didChange state: XiaomiHIDConnectionState) {
+        guard started || state == .stopped else { return }
         connectionState = state
         switch state {
         case .connected:
+            (lastInputMonitoringGranted, lastAccessibilityGranted) = permissions()
+            guard lastInputMonitoringGranted else {
+                monitor.stop()
+                connectionState = .failed("输入监控未授权 · 请在「系统」页授权")
+                notifyStatus()
+                return
+            }
             mappingManager.recoverLeftovers()
             applyMapping()
-            delegate?.xiaomiCoordinator(self, didChangeConnection: true)
+            if monitor.isConnected { delegate?.xiaomiCoordinator(self, didChangeConnection: true) }
         case .stopped, .waiting, .failed:
-            process(engine.reset())
-            releaseAllHolds()
+            releaseMapping()
             delegate?.xiaomiCoordinator(self, didChangeConnection: false)
         }
         notifyStatus()
     }
 
-    func xiaomiMonitor(_ monitor: XiaomiHIDMonitor, didPress button: XiaomiButton) {
-        guard featureEnabled, settings.enabled else { return }
+    func xiaomiMonitor(_: XiaomiHIDMonitor, didPress button: XiaomiButton) {
+        guard acceptsButtons else { return }
         if debugInput { logStandardError("XIAOMI INPUT press \(button.rawValue)") }
         let events = engine.press(
             button,
@@ -252,8 +323,8 @@ final class XiaomiRemoteCoordinator: NSObject, XiaomiHIDMonitorDelegate {
         scheduleTick()
     }
 
-    func xiaomiMonitor(_ monitor: XiaomiHIDMonitor, didRelease button: XiaomiButton) {
-        guard featureEnabled, settings.enabled else { return }
+    func xiaomiMonitor(_: XiaomiHIDMonitor, didRelease button: XiaomiButton) {
+        guard acceptsButtons else { return }
         if debugInput { logStandardError("XIAOMI INPUT release \(button.rawValue)") }
         let events = engine.release(
             button,
@@ -265,8 +336,9 @@ final class XiaomiRemoteCoordinator: NSObject, XiaomiHIDMonitorDelegate {
         scheduleTick()
     }
 
-    func xiaomiMonitorVoiceKey(_ monitor: XiaomiHIDMonitor, pressed: Bool) {
-        guard featureEnabled else { return }
+    func xiaomiMonitorVoiceKey(_: XiaomiHIDMonitor, pressed: Bool) {
+        guard started, monitor.isConnected, voiceEnabled, mappingApplied, voicePressed != pressed else { return }
+        voicePressed = pressed
         onVoiceKey?(pressed)
     }
 
@@ -305,7 +377,7 @@ final class XiaomiRemoteCoordinator: NSObject, XiaomiHIDMonitorDelegate {
         guard let deadline = engine.nextDeadline else { return }
         let delay = max(0, deadline - now)
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-            guard let self, self.tickToken == token else { return }
+            guard let self, self.tickToken == token, self.acceptsButtons else { return }
             self.tick()
         }
     }
