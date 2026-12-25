@@ -5,6 +5,20 @@ import OrangeBeamCore
 
 /// Verifies the menu bar item renders supplied state without touching a remote.
 func qaMenuBar() throws {
+    for (style, background) in [(NSAppearance.Name.aqua, 1.0), (.darkAqua, 0.0)] {
+        guard let appearance = NSAppearance(named: style) else { throw MessageError("Missing appearance") }
+        var contrast = 0.0
+        appearance.performAsCurrentDrawingAppearance {
+            guard let rgb = MenuBarController.connectedMenuColor.usingColorSpace(.sRGB) else { return }
+            func linear(_ v: CGFloat) -> Double {
+                v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4)
+            }
+            let y = 0.2126 * linear(rgb.redComponent) + 0.7152 * linear(rgb.greenComponent)
+                + 0.0722 * linear(rgb.blueComponent)
+            contrast = (max(background, y) + 0.05) / (min(background, y) + 0.05)
+        }
+        guard contrast >= 4.5 else { throw MessageError("Low menu contrast: \(contrast)") }
+    }
     let bar = MenuBarController(target: NSObject())
     defer { bar.retire() }
 

@@ -162,6 +162,13 @@ final class MenuBarController {
         return trimmed.contains(device) ? "● \(trimmed)" : "● \(device)：\(trimmed)"
     }
 
+    static let connectedMenuColor = NSColor(name: nil) { appearance in
+        if appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua {
+            return NSColor(srgbRed: 0.39, green: 0.91, blue: 0.56, alpha: 1)
+        }
+        return NSColor(srgbRed: 0, green: 0.40, blue: 0.20, alpha: 1)
+    }
+
     private static func applyStatus(
         _ item: NSMenuItem,
         device: String,
@@ -176,6 +183,24 @@ final class MenuBarController {
                 .foregroundColor: color,
             ]
         )
+        // AppKit dims even explicit attributed colors on disabled menu items.
+        // Keep the status noninteractive and let the label draw at full contrast.
+        guard color == .systemGreen else {
+            item.view = nil
+            return
+        }
+        let label = (item.view?.subviews.first as? NSTextField) ?? NSTextField(labelWithString: "")
+        label.stringValue = title
+        label.font = NSFont.menuFont(ofSize: 0)
+        label.textColor = connectedMenuColor
+        label.sizeToFit()
+        let row = item.view ?? NSView()
+        row.setFrameSize(NSSize(width: label.frame.width + 32, height: 24))
+        label.setFrameOrigin(NSPoint(x: 14, y: floor((row.frame.height - label.frame.height) / 2)))
+        if item.view == nil {
+            row.addSubview(label)
+            item.view = row
+        }
     }
 
     /// Menu bar glyph: the app icon's lamp, light cone and pool as a template
