@@ -1,7 +1,7 @@
 import Foundation
 
 /// Version of this build, as published in the release tag.
-public let orangeBeamVersion = "1.0.0"
+public let orangeBeamVersion = "1.0.1"
 
 /// How often the app looks for a new release. Checks only read the public
 /// GitHub release list; nothing is downloaded or installed automatically.
