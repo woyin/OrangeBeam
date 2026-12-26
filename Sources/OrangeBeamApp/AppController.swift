@@ -1,6 +1,7 @@
 import AppKit
 import Carbon
 import CoreGraphics
+import Dispatch
 import Foundation
 import OrangeBeamCore
 import QuartzCore
@@ -45,8 +46,10 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
     private var message = ""
     private var menuBar: MenuBarController?
     private let talkTimer = TalkTimerCoordinator()
-    private var frameTimer: Timer?
-    private var fastTimer = false
+    private var maintenanceTimer: Timer?
+    private var displayTimer: Timer?
+    private var displayLoopActive = false
+    private var signalSources: [DispatchSourceSignal] = []
     /// CADisplayLink needs macOS 14, so the stored reference stays untyped.
     private var displayLink: AnyObject?
     private var displayLinkScreenID: UInt32?
@@ -183,7 +186,7 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
             }
             requestRequiredPermissionsIfNeeded()
         }
-        installTimer(fast: false)
+        installSignalWakeups()
         tick()
     }
 
@@ -198,8 +201,7 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
         voice.stop()
         guard remote.shouldDelayTermination else { return .terminateNow }
         closing = true
-        frameTimer?.invalidate()
-        stopDisplayLink()
+        stopTimers()
         cursor.setHidden(false)
         remote.stop()
         return .terminateLater
@@ -207,9 +209,8 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
 
     func applicationWillTerminate(_ notification: Notification) {
         closing = true
-        frameTimer?.invalidate()
-        frameTimer = nil
-        stopDisplayLink()
+        stopTimers()
+        retireSignalWakeups()
         cursor.setHidden(false)
         hotkeys = nil
         capture.stop()
@@ -235,50 +236,183 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
 
     // MARK: Frame
 
-    private func installTimer(fast: Bool) {
-        frameTimer?.invalidate()
-        frameTimer = nil
-        stopDisplayLink()
-        if fast && startDisplayLink() {
-            fastTimer = true
+    private func stopTimers() {
+        maintenanceTimer?.invalidate()
+        maintenanceTimer = nil
+        stopDisplayLoop()
+    }
+
+    private func installSignalWakeups() {
+        guard signalSources.isEmpty else { return }
+        for number in [SIGINT, SIGTERM, SIGHUP] {
+            let source = DispatchSource.makeSignalSource(signal: number, queue: .main)
+            source.setEventHandler { [weak self] in
+                guard let self, !self.closing else { return }
+                NSApplication.shared.terminate(nil)
+            }
+            source.resume()
+            signalSources.append(source)
+        }
+    }
+
+    private func retireSignalWakeups() {
+        for source in signalSources {
+            source.cancel()
+        }
+        signalSources.removeAll()
+    }
+
+    private func checkTermination() -> Bool {
+        guard !closing else { return false }
+        let now = self.now
+        if (stopSignals?.received() ?? 0) != 0 || (exitAfter.map { now >= $0 } ?? false) {
+            NSApplication.shared.terminate(nil)
+            return true
+        }
+        return false
+    }
+
+    /// Schedule one low-frequency maintenance wakeup at the next exact deadline
+    /// or at the idle cap, whichever comes first.
+    private func scheduleMaintenance() {
+        maintenanceTimer?.invalidate()
+        maintenanceTimer = nil
+        guard !closing else { return }
+        let delay = maintenanceDelay()
+        let timer = Timer(timeInterval: max(delay, 0), repeats: false) { [weak self] _ in
+            self?.maintenanceTimerFired()
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        maintenanceTimer = timer
+    }
+
+    private func maintenanceDelay() -> TimeInterval {
+        let now = self.now
+        let dateNow = Date()
+        var deadlines: [Double?] = [exitAfter]
+        deadlines.append(FrameSchedule.nextCountdownDeadline(countdown.currentState, now: now))
+        deadlines.append(FrameSchedule.nextTalkTimerDeadline(
+            now: now,
+            elapsed: talkTimer.elapsed(now),
+            timers: settings.timers
+        ))
+        if toast.isShowing {
+            deadlines.append(now + max(toast.expiresAt.timeIntervalSince(dateNow), 0))
+        }
+        if let panel, panel.window.isVisible {
+            deadlines.append(now + max(panelRefreshAt.timeIntervalSince(dateNow), 0))
+        }
+        deadlines.append(now + max(1.0 - dateNow.timeIntervalSince(screenCheckAt), 0))
+        if initialDemo == nil && remote.isEnabled && remote.autoReconnect && !remote.hasSession {
+            deadlines.append(now + FrameSchedule.reconnectInterval)
+        }
+        return FrameSchedule.nextDelay(now: now, deadlines: deadlines)
+    }
+
+    private func maintenanceTimerFired() {
+        maintenanceTimer = nil
+        guard !closing else { return }
+        let now = self.now
+        runMaintenance(now: now, dateNow: Date())
+    }
+
+    /// Low-frequency work: termination, reconnect/update policy, panel and
+    /// display-layout refreshes, timers, countdown, reminders and scheduling.
+    private func runMaintenance(now: Double, dateNow: Date) {
+        guard !closing else { return }
+        if checkTermination() { return }
+        remote.maybeReconnect()
+        updates.maybeCheck(settings: settings)
+
+        if let panel, panel.window.isVisible, dateNow >= panelRefreshAt {
+            panelRefreshAt = dateNow.addingTimeInterval(1.0)
+            // Privacy queries block the main thread on tccd; only refresh them
+            // when no effect is on screen and at most every ten seconds.
+            let effectOnScreen = presentation.active(now) || presentation.blackout
+            let permissions = !effectOnScreen && dateNow >= permissionRefreshAt
+            if permissions {
+                permissionRefreshAt = dateNow.addingTimeInterval(10.0)
+            }
+            refreshPanel(permissions: permissions)
+        }
+
+        if dateNow.timeIntervalSince(screenCheckAt) >= 1.0 {
+            screenCheckAt = dateNow
+            overlays?.refreshScreens(state: presentation)
+        }
+
+        if let error = capture.error {
+            presentation.hide()
+            capture.stop()
+            capture.clearError()
+            setMessage("放大镜已停止：\(error)")
+        }
+
+        talkTimer.update()
+        countdown.update(now: now)
+        toast.expireIfNeeded(now: dateNow)
+        cursor.setHidden(presentation.remoteShowing() || presentation.blackout)
+        hotkeys?.setEscape(presentation.lingers(now))
+        updateDisplayLoop(now: now)
+        scheduleMaintenance()
+    }
+
+    /// Event-driven full refresh: run both phases once so UI changes apply
+    /// immediately, then reschedule the next maintenance wakeup.
+    private func tick() {
+        guard !closing else { return }
+        if checkTermination() { return }
+        let now = self.now
+        let dateNow = Date()
+        runMaintenance(now: now, dateNow: dateNow)
+        runDisplay(now: now)
+    }
+
+    private func updateDisplayLoop(now: Double) {
+        guard !closing else {
+            stopDisplayLoop()
             return
         }
-        let interval: TimeInterval = fast ? 1.0 / 60.0 : 0.25
+        if presentation.active(now) {
+            startDisplayLoopIfNeeded()
+        } else if displayLoopActive {
+            stopDisplayLoop()
+            runDisplay(now: now)
+        }
+    }
+
+    private func startDisplayLoopIfNeeded() {
+        guard !displayLoopActive else { return }
+        let screen = pointerScreen()
+        let screenID = screen.map(screenDisplayID)
+        let refreshRate = Double(screen?.maximumFramesPerSecond ?? 60)
+        if #available(macOS 14.0, *), let screen {
+            let link = screen.displayLink(target: self, selector: #selector(displayFrame(_:)))
+            link.add(to: .main, forMode: .common)
+            displayLink = link
+            displayLinkScreenID = screenID
+            displayLoopActive = true
+            return
+        }
+        let interval = FrameSchedule.displayInterval(refreshRate: refreshRate)
         let timer = Timer(
             timeInterval: interval,
             target: self,
-            selector: #selector(onFrameTimer(_:)),
+            selector: #selector(onDisplayTimer(_:)),
             userInfo: nil,
             repeats: true
         )
         RunLoop.main.add(timer, forMode: .common)
-        frameTimer = timer
-        fastTimer = fast
+        displayTimer = timer
+        displayLinkScreenID = screenID
+        displayLoopActive = true
     }
 
-    @objc private func onFrameTimer(_ timer: Timer) {
-        tick()
-    }
-
-    @objc private func displayFrame(_ link: AnyObject) {
-        // Follow the pointer to another display's refresh cadence.
-        if let linked = displayLinkScreenID,
-           let screen = pointerScreen(),
-           screenDisplayID(screen) != linked {
-            installTimer(fast: true)
-            return
-        }
-        tick()
-    }
-
-    private func startDisplayLink() -> Bool {
-        guard #available(macOS 14.0, *) else { return false }
-        guard let screen = pointerScreen() else { return false }
-        let link = screen.displayLink(target: self, selector: #selector(displayFrame(_:)))
-        link.add(to: .main, forMode: .common)
-        displayLink = link
-        displayLinkScreenID = screenDisplayID(screen)
-        return true
+    private func stopDisplayLoop() {
+        displayTimer?.invalidate()
+        displayTimer = nil
+        stopDisplayLink()
+        displayLoopActive = false
     }
 
     private func stopDisplayLink() {
@@ -289,59 +423,38 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
         displayLinkScreenID = nil
     }
 
-    private func pointerScreen() -> NSScreen? {
-        let mouse = NSEvent.mouseLocation
-        return NSScreen.screens.first { overlayContains(screenRect($0.frame), mouse) }
-            ?? NSScreen.screens.first
+    @objc private func onDisplayTimer(_ timer: Timer) {
+        displayFrameTick()
     }
 
-    /// One frame: signals, reconnect, panel, capture, timers, countdown,
-    /// overlays and the hot-key Escape registration.
+    @objc private func displayFrame(_ link: AnyObject) {
+        displayFrameTick()
+    }
 
-    private func tick() {
+    private func displayFrameTick() {
         guard !closing else { return }
-        let now = self.now
-        if (stopSignals?.received() ?? 0) != 0 || (exitAfter.map { now >= $0 } ?? false) {
-            NSApplication.shared.terminate(nil)
+        // Follow the pointer to another display's refresh cadence.
+        if let linked = displayLinkScreenID,
+           let screen = pointerScreen(),
+           screenDisplayID(screen) != linked {
+            stopDisplayLoop()
+            startDisplayLoopIfNeeded()
             return
         }
-        remote.maybeReconnect()
-        updates.maybeCheck(settings: settings)
-
-        if let panel, panel.window.isVisible, Date() >= panelRefreshAt {
-            panelRefreshAt = Date().addingTimeInterval(1.0)
-            // Privacy queries block the main thread on tccd; only refresh them
-            // when no effect is on screen and at most every ten seconds.
-            let effectOnScreen = presentation.active(now) || presentation.blackout
-            let permissions = !effectOnScreen && Date() >= permissionRefreshAt
-            if permissions {
-                permissionRefreshAt = Date().addingTimeInterval(10.0)
-            }
-            refreshPanel(permissions: permissions)
+        if checkTermination() { return }
+        let now = self.now
+        if !presentation.active(now) {
+            runDisplay(now: now)
+            stopDisplayLoop()
+            return
         }
+        runDisplay(now: now)
+    }
 
-        if Date().timeIntervalSince(screenCheckAt) >= 1.0 {
-            screenCheckAt = Date()
-            overlays?.refreshScreens(state: presentation)
-        }
-
-        if let error = capture.error {
-            presentation.hide()
-            capture.stop()
-            setMessage("放大镜已停止：\(error)")
-        }
-
-        talkTimer.update()
-        countdown.update(now: now)
-        toast.expireIfNeeded()
-
+    /// High-rate display work only: overlays, capture status and cursor/escape
+    /// presentation. No panel, reconnect, update or timer maintenance here.
+    private func runDisplay(now: Double) {
         let active = presentation.active(now)
-        // The effect stands in for the pointer only while the remote drives it
-        // (or the screen is black); mouse previews keep the pointer visible.
-        cursor.setHidden(presentation.remoteShowing() || presentation.blackout)
-        if active != fastTimer {
-            installTimer(fast: active)
-        }
         let pointer = NSEvent.mouseLocation
         overlays?.render(
             pointer: pointer,
@@ -350,6 +463,8 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
             capture: capture,
             captureAllowed: effects.captureAllowed
         )
+        cursor.setHidden(presentation.remoteShowing() || presentation.blackout)
+        hotkeys?.setEscape(presentation.lingers(now))
         if let error = capture.error {
             setMessage("放大镜已停止：\(error)")
         } else if active && presentation.effect == .magnify && !capture.hasFrame {
@@ -359,9 +474,12 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
                     : "实时放大需要屏幕录制权限；聚光和激光仍可使用。"
             )
         }
-        // Escape clears what stays on screen without the remote held; while the
-        // top button is down, releasing it already ends the effect.
-        hotkeys?.setEscape(presentation.lingers(now))
+    }
+
+    private func pointerScreen() -> NSScreen? {
+        let mouse = NSEvent.mouseLocation
+        return NSScreen.screens.first { overlayContains(screenRect($0.frame), mouse) }
+            ?? NSScreen.screens.first
     }
 
     // MARK: Menu bar

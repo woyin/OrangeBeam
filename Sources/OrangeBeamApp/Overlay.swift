@@ -456,7 +456,7 @@ final class Overlay {
         repaint(before: before, contentChanged: false)
     }
 
-    func render(pointer: CGPoint, state: Presentation, capture: ScreenCapture) {
+    func render(pointer: CGPoint, state: Presentation, capture: ScreenCaptureControlling) {
         guard let local = globalFrame.localPoint(
             Point(x: Double(pointer.x), y: Double(pointer.y))
         ) else {
@@ -504,10 +504,32 @@ final class Overlay {
     }
 }
 
+/// Capture operations the overlay controller drives. `ScreenCapture` is the
+/// production implementation; tests substitute a recorder.
+protocol ScreenCaptureControlling: AnyObject {
+    func start(displayID: UInt32, width: Int, height: Int)
+    func stop()
+    func clearError()
+    var hasFrame: Bool { get }
+    var error: String? { get }
+    func tile(
+        center: CGPoint,
+        radius: CGFloat,
+        zoom: CGFloat,
+        scale: CGFloat,
+        viewSize: CGSize
+    ) -> (sequence: UInt64, pointRect: CGRect, image: CGImage)?
+}
+
+extension ScreenCapture: ScreenCaptureControlling {}
+
 /// Owns one overlay panel per display and applies the presentation state.
 final class OverlayWindowController {
     private(set) var overlays: [Overlay] = []
     private var lastState = Presentation()
+    /// Display whose capture this controller requested; nil once stopped.
+    /// Tracks in-flight startup too, where `hasFrame` is still false.
+    private var captureDisplayID: UInt32?
 
     init() {
         refreshScreens(state: lastState)
@@ -553,7 +575,7 @@ final class OverlayWindowController {
         pointer: CGPoint,
         state: Presentation,
         now: Double,
-        capture: ScreenCapture,
+        capture: ScreenCaptureControlling,
         captureAllowed: Bool = true
     ) {
         lastState = state
@@ -562,19 +584,23 @@ final class OverlayWindowController {
         }
         let pointerPoint = Point(x: Double(pointer.x), y: Double(pointer.y))
         let active = state.active(now)
-        if active && state.effect == .magnify && captureAllowed {
-            let target = overlays.first { overlayContains($0.globalFrame, pointer) }
-                ?? overlays.first
-            if let target {
-                let frame = target.frame
-                capture.start(
-                    displayID: target.displayID,
-                    width: Int((frame.size.width * target.scale).rounded()),
-                    height: Int((frame.size.height * target.scale).rounded())
-                )
-            }
-        } else if capture.hasFrame || state.effect != .magnify || !active {
+        let wantsCapture = active
+            && state.effect == .magnify
+            && captureAllowed
+            && capture.error == nil
+        if wantsCapture,
+           let target = overlays.first(where: { overlayContains($0.globalFrame, pointer) })
+               ?? overlays.first {
+            let frame = target.frame
+            captureDisplayID = target.displayID
+            capture.start(
+                displayID: target.displayID,
+                width: Int((frame.size.width * target.scale).rounded()),
+                height: Int((frame.size.height * target.scale).rounded())
+            )
+        } else if captureDisplayID != nil || capture.hasFrame {
             capture.stop()
+            captureDisplayID = nil
         }
         for overlay in overlays {
             if state.blackout {
