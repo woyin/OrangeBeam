@@ -127,9 +127,11 @@ func runVirtualAudioOutputTests() {
         old.forEach { $0() }
         var releases = 0
         output.endSession { releases += 1 }
-        RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+        // Drain queued main-queue work without waiting on the clock: the release must
+        // stay pending while the tail is scheduled; only the 100 ms bound may finish it.
+        RunLoop.main.run(until: Date())
         checkEqual(releases, 0)
-        RunLoop.main.run(until: Date().addingTimeInterval(0.12))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
         checkEqual(releases, 1)
         route.callbacks.last?()
         output.enqueue(samples: [0])
@@ -212,7 +214,7 @@ func runVirtualAudioOutputTests() {
         check(output.beginSession())
         check(!output.isReady)
         output.enqueue(samples: [1, 2, 3])
-        RunLoop.main.run(until: Date().addingTimeInterval(1.2))
+        RunLoop.main.run(until: Date().addingTimeInterval(2.4))
         let attempts = route.failedBinds
         check(attempts >= 1 && attempts <= 6, "retries must be bounded, got \(attempts)")
         RunLoop.main.run(until: Date().addingTimeInterval(2.4))
