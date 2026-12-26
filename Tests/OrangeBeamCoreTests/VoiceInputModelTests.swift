@@ -234,7 +234,7 @@ func runVoiceInputModelTests() {
         checkEqual(defaults.voiceKeyMode, .function)
         checkEqual(defaults.voiceCustomShortcut, nil)
         checkEqual(defaults.voiceKeyDisplayName, "Fn/地球键")
-        checkEqual(defaults.driverMode, .existing)
+        checkEqual(defaults.driverMode, .bundled)
         checkEqual(defaults.deviceUID, "")
         checkEqual(defaults.outputLevelPercent, 100)
         checkEqual(defaults.autoSwitchInputSource, false)
@@ -297,7 +297,16 @@ func runVoiceInputModelTests() {
         checkEqual(tolerant.tool, .other)
         checkEqual(tolerant.mode, .ask)
         checkEqual(tolerant.outputLevelPercent, 120)
-        checkEqual(tolerant.driverMode, .existing, "legacy JSON defaults to existing driver")
+        checkEqual(tolerant.driverMode, .bundled, "blank legacy JSON defaults to bundled driver")
+
+        let legacyExternal = """
+        {"enabled":true,"tool":"other","mode":"dictation","voiceKeyMode":"fn","deviceUID":"BlackHole2ch_UID","outputLevelPercent":100,"autoSwitchInputSource":false,"targetInputSourceID":""}
+        """
+        checkEqual(
+            VoiceInputSettings.parse(Data(legacyExternal.utf8)).driverMode,
+            .existing,
+            "legacy JSON with explicit external deviceUID keeps existing driver"
+        )
 
         let bundledJSON = String(data: original.jsonData(), encoding: .utf8) ?? ""
         check(bundledJSON.contains("\"driverMode\" : \"bundled\""), "driverMode is persisted")

@@ -16,7 +16,7 @@ func runVoiceSessionTests() {
 
     runTest("disabled voice preserves explicit offline UID without configuring audio") {
         let uid = "offline-third-party-voice-test"
-        let voice = VoiceInputCoordinator(settings: VoiceInputSettings(enabled: false, deviceUID: uid))
+        let voice = VoiceInputCoordinator(settings: VoiceInputSettings(enabled: false, deviceUID: uid, driverMode: .existing))
         var writes = 0
         voice.onSettingsChanged = { _ in writes += 1 }
         voice.refreshAudioDevices()
@@ -198,7 +198,7 @@ private final class VoiceRig: VoiceSessionBridge, VoiceSessionKeys {
                                           targetInputSourceID: "target")
         let environment = VoiceSessionEnvironment(
             now: { self.time },
-            devices: { [AudioOutputDevice(id: 1, uid: "BlackHole2ch_UID", name: "mock")] },
+            devices: { [AudioOutputDevice(id: 1, uid: "OrangeBeam2ch_UID", name: "OrangeBeam 2ch")] },
             permitted: { true }, current: { self.source },
             select: { self.source = $0; return true },
             restore: { self.source = $0; self.restored.append($0); return true }

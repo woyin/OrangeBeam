@@ -281,10 +281,10 @@ public struct VoiceTriggerPlan: Equatable {
 }
 
 public enum VoiceDriverMode: String, CaseIterable, Codable, Identifiable {
-    /// Mature external virtual audio driver (BlackHole 2ch / MiRemoteV 2ch).
-    case existing
     /// The open-source virtual audio driver shipped inside Orange Beam.
     case bundled
+    /// Mature external virtual audio driver (BlackHole 2ch / MiRemoteV 2ch).
+    case existing
 
     public var id: String { rawValue }
 
@@ -422,7 +422,7 @@ public struct VoiceInputSettings: StoredSettings {
         outputLevelPercent: Int = 100,
         autoSwitchInputSource: Bool = false,
         targetInputSourceID: String = "",
-        driverMode: VoiceDriverMode = .existing
+        driverMode: VoiceDriverMode = .bundled
     ) {
         self.enabled = enabled
         self.tool = tool
@@ -444,6 +444,10 @@ public struct VoiceInputSettings: StoredSettings {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        let deviceUID = c.field(.deviceUID, in: decoder, default: "")
+        // Legacy configs without driverMode that already chose an external
+        // device keep .existing; fresh or blank configs default to .bundled.
+        let fallbackMode: VoiceDriverMode = deviceUID.isEmpty ? .bundled : .existing
         self.init(
             enabled: c.field(.enabled, in: decoder, default: false),
             tool: c.field(.tool, in: decoder, default: .other),
@@ -451,11 +455,11 @@ public struct VoiceInputSettings: StoredSettings {
             customStartShortcut: c.field(.customStartShortcut, in: decoder, default: nil),
             voiceKeyMode: c.field(.voiceKeyMode, in: decoder, default: .function),
             voiceCustomShortcut: c.field(.voiceCustomShortcut, in: decoder, default: nil),
-            deviceUID: c.field(.deviceUID, in: decoder, default: ""),
+            deviceUID: deviceUID,
             outputLevelPercent: c.field(.outputLevelPercent, in: decoder, default: 100),
             autoSwitchInputSource: c.field(.autoSwitchInputSource, in: decoder, default: false),
             targetInputSourceID: c.field(.targetInputSourceID, in: decoder, default: ""),
-            driverMode: c.field(.driverMode, in: decoder, default: .existing)
+            driverMode: c.field(.driverMode, in: decoder, default: fallbackMode)
         )
     }
 

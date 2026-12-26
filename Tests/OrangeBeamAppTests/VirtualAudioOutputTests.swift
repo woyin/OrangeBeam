@@ -173,7 +173,7 @@ func runVirtualAudioOutputTests() {
             check(false, "missing driver/device popup")
             return
         }
-        checkEqual(driverPopup.indexOfSelectedItem, 1)
+        checkEqual(driverPopup.indexOfSelectedItem, 0)
         checkEqual(devicePopup.itemTitles, ["OrangeBeam 2ch"])
         check(!devicePopup.isEnabled, "bundled device popup should be fixed")
         let action = all.compactMap { $0 as? NSButton }.first(where: { $0.title == "卸载驱动…" })
@@ -190,7 +190,7 @@ func runVirtualAudioOutputTests() {
             check(false, "missing existing driver/device popup")
             return
         }
-        checkEqual(driverPopupExisting.indexOfSelectedItem, 0)
+        checkEqual(driverPopupExisting.indexOfSelectedItem, 1)
         checkEqual(devicePopupExisting.itemTitles, ["MiRemoteV 2ch"])
         check(devicePopupExisting.isEnabled, "existing device popup should be selectable")
         let hiddenAction = allExisting.compactMap { $0 as? NSButton }.first(where: { $0.title == "卸载驱动…" })
