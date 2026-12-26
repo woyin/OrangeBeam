@@ -4,7 +4,7 @@
 
 用 Swift、AppKit 和 IOKit 实现的 macOS 菜单栏工具，面向第一代 Logitech Spotlight 翻页器，并支持小米蓝牙遥控器（2 / 2 Pro）按键映射与语音输入。支持 Apple Silicon，部署目标为 macOS 13 及以上。
 
-**v1.0.1 正式版**：内置全开源虚拟音频驱动 `OrangeBeam 2ch`（`OrangeBeamAudio.driver`），小米遥控器语音输入默认由自带驱动直接完成音频转发，**无需安装 BlackHole 等第三方虚拟声卡**（仍保留 BlackHole / MiRemoteV 作为可选兼容项）。旧版蓝牙实测记录保留在 [验证记录](docs/VALIDATION.md)。
+**v1.0.2 正式版**：内置全开源虚拟音频驱动 `OrangeBeam 2ch`（`OrangeBeamAudio.driver`），小米遥控器语音输入默认由自带驱动直接完成音频转发，**无需安装 BlackHole 等第三方虚拟声卡**（仍保留 BlackHole / MiRemoteV 作为可选兼容项）。本版性能优化：无特效时停止高帧率循环，仅按最近截止时间低频唤醒；特效期间把高帧率绘制与面板、重连、更新、计时等低频维护拆开；放大镜优先从采集缓冲直接裁剪并全进程复用同一个 CoreImage 上下文；修复覆盖层采集在放大镜隐藏、出错或切换显示器时重复停止及错误状态残留。旧版蓝牙实测记录保留在 [验证记录](docs/VALIDATION.md)。
 
 ## 快速使用
 
