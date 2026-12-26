@@ -20,7 +20,7 @@ func runFrameScheduleTests() {
             deadlines: [nil, nil]
         )
         check(!idle.displayActive)
-        check(abs(idle.maintenanceDelay - 1.0) < 1e-12)
+        check(idle.maintenanceDelay == nil, "idle app must not arm a maintenance timer")
         check(abs(idle.displayInterval - 1.0 / 120.0) < 1e-12)
 
         let active = FrameSchedule.plan(
@@ -30,7 +30,7 @@ func runFrameScheduleTests() {
             deadlines: [nil]
         )
         check(active.displayActive)
-        check(abs(active.maintenanceDelay - 1.0) < 1e-12)
+        check(active.maintenanceDelay == nil, "display frames do not create maintenance deadlines")
         check(abs(active.displayInterval - 1.0 / 60.0) < 1e-12)
 
         let switched = FrameSchedule.plan(
@@ -40,7 +40,7 @@ func runFrameScheduleTests() {
             deadlines: [nil]
         )
         check(!switched.displayActive)
-        check(abs(switched.maintenanceDelay - 1.0) < 1e-12)
+        check(switched.maintenanceDelay == nil)
         check(abs(switched.displayInterval - 1.0 / 120.0) < 1e-12)
     }
 
@@ -49,7 +49,7 @@ func runFrameScheduleTests() {
             now: 100.0,
             deadlines: [nil, 100.4, nil]
         )
-        check(abs(exitDeadline - 0.4) < 1e-12)
+        check(abs((exitDeadline ?? -1) - 0.4) < 1e-12)
 
         let dueNow = FrameSchedule.nextDelay(now: 100.0, deadlines: [100.0])
         checkEqual(dueNow, 0.0)
@@ -57,14 +57,82 @@ func runFrameScheduleTests() {
         let past = FrameSchedule.nextDelay(now: 100.0, deadlines: [99.0])
         checkEqual(past, 0.0)
 
-        let capped = FrameSchedule.nextDelay(now: 100.0, deadlines: [200.0, nil])
-        check(abs(capped - 1.0) < 1e-12)
+        let far = FrameSchedule.nextDelay(now: 100.0, deadlines: [200.0, nil])
+        checkEqual(far, 100.0)
 
-        let reconnect = FrameSchedule.nextDelay(
-            now: 100.0,
-            deadlines: [100.0 + FrameSchedule.reconnectInterval]
+        let none = FrameSchedule.nextDelay(now: 100.0, deadlines: [nil, nil])
+        check(none == nil, "no deadlines must return nil")
+
+        let dateNow = Date(timeIntervalSince1970: 1_097.5)
+        let reconnectAt = Date(timeIntervalSince1970: 1_100.0)
+        let converted = FrameSchedule.monotonicDeadline(reconnectAt, dateNow: dateNow, now: 50.0)
+        check(abs((converted ?? -1) - 52.5) < 1e-12)
+
+        let pastWall = FrameSchedule.monotonicDeadline(
+            Date(timeIntervalSince1970: 1_000.0),
+            dateNow: dateNow,
+            now: 50.0
         )
-        check(abs(reconnect - 0.25) < 1e-12)
+        checkEqual(pastWall, 50.0)
+        check(FrameSchedule.monotonicDeadline(nil, dateNow: dateNow, now: 50.0) == nil)
+    }
+
+    runTest("frame schedule covers update, toast, demo and reconnect deadlines") {
+        let now = 1_000.0
+        let dateNow = Date(timeIntervalSince1970: 2_000.0)
+        let demoExit = 1_040.0
+        let updateDeadline = 1_030.0
+        let toastExpires = Date(timeIntervalSince1970: 2_005.0)
+        let reconnectAt = Date(timeIntervalSince1970: 2_002.0)
+        let deadlines: [Double?] = [
+            demoExit,
+            updateDeadline,
+            FrameSchedule.monotonicDeadline(toastExpires, dateNow: dateNow, now: now),
+            FrameSchedule.monotonicDeadline(reconnectAt, dateNow: dateNow, now: now),
+        ]
+        let delay = FrameSchedule.nextDelay(now: now, deadlines: deadlines)
+        check(abs((delay ?? -1) - 2.0) < 1e-12)
+        checkEqual(
+            FrameSchedule.nextDelay(now: now, deadlines: [demoExit, updateDeadline]),
+            30.0
+        )
+    }
+
+    runTest("frame schedule consumes update checker deadline") {
+        let checker = UpdateChecker()
+        checker.deferNextCheck(now: 1_000, delay: 30)
+        checker.refreshSchedule(
+            now: 1_000,
+            settings: Settings(updateCheck: .daily),
+            unixNow: 2_000,
+            isDemo: false
+        )
+        let delay = FrameSchedule.nextDelay(now: 1_000, deadlines: [checker.nextCheckDeadline])
+        check(abs((delay ?? -1) - 30.0) < 1e-12)
+
+        checker.refreshSchedule(
+            now: 1_000,
+            settings: Settings(updateCheck: .off),
+            unixNow: 2_000,
+            isDemo: false
+        )
+        check(checker.nextCheckDeadline == nil)
+        check(FrameSchedule.nextDelay(now: 1_000, deadlines: [checker.nextCheckDeadline]) == nil)
+    }
+
+    runTest("presentation preview and flash expose maintenance deadlines") {
+        var state = Presentation()
+        check(state.nextVisibilityDeadline(after: 10.0) == nil)
+
+        state.preview(10.0, seconds: 10.0)
+        check(abs((state.nextVisibilityDeadline(after: 12.0) ?? -1) - 20.0) < 1e-12)
+
+        state.flash(10.0, seconds: 1.2)
+        check(abs((state.nextVisibilityDeadline(after: 10.5) ?? -1) - 11.2) < 1e-12)
+        check(state.nextVisibilityDeadline(after: 20.0) == nil)
+
+        state.hide()
+        check(state.nextVisibilityDeadline(after: 0.0) == nil)
     }
 
     runTest("frame schedule countdown deadlines across states") {

@@ -83,7 +83,36 @@ func qaRemoteWorker() throws {
         open: { blocked }, persist: { _ in throw MessageError("offline read-only volume") }, notify: { _ in })
     let deniedResult = denied.join(timeout: 3)
     try require(deniedResult.error != nil && !denied.isRunning && blocked.writes == 0, "control changed without a durable record")
-    print("PASS worker recovery, failed persistence, input edges, queue overflow and disconnect")
+    // Connected-idle worker: the first button report, a queued command and
+    // stop must not wait for the longer idle read timeout.
+    let idleDevice = QARemoteDevice()
+    idleDevice.clearTop()
+    let idleEvents = QARemoteEvents()
+    let idle = RemoteWorker.start(unrestored: [], pointerSpeed: .default, isBluetooth: true,
+                                  open: { idleDevice }, notify: idleEvents.append)
+    defer { _ = idle.stop() }
+    try require(idleEvents.connected.wait(timeout: .now() + 3) == .success, "idle setup: not connected")
+    try require(idleEvents.speedUnavailable.wait(timeout: .now() + 3) == .success, "idle setup: no speed failure")
+    Thread.sleep(forTimeInterval: 0.15)
+    let firstKeyStart = Date()
+    var notification = [UInt8](repeating: 0, count: 20)
+    notification[0...3] = [0x11, 0xff, 5, 0]
+    notification[4...5] = [UInt8(TOP_HOLD >> 8), UInt8(TOP_HOLD & 0xff)]
+    idleDevice.reports.receive(notification)
+    try require(idleEvents.topHeldEdge.wait(timeout: .now() + 1) == .success, "first button report dropped while idle")
+    try require(Date().timeIntervalSince(firstKeyStart) < 0.4, "first button report waited for the idle timeout")
+    Thread.sleep(forTimeInterval: 0.15)
+    let commandStart = Date()
+    try require(idle.setPointerSpeed(preset: .half50, customPercent: 50), "idle command rejected")
+    try require(idleEvents.speedChanged.wait(timeout: .now() + 1) == .success, "idle command not handled")
+    let commandElapsed = Date().timeIntervalSince(commandStart)
+    try require(commandElapsed < 0.4, "idle command waited for the idle timeout: \(commandElapsed)")
+    Thread.sleep(forTimeInterval: 0.15)
+    let stopStart = Date()
+    let idleResult = idle.stop()
+    try require(idleResult.error == nil, "idle stop reported an error")
+    try require(Date().timeIntervalSince(stopStart) < 0.4, "stop waited for the idle timeout")
+    print("PASS worker recovery, failed persistence, input edges, queue overflow, idle wake and disconnect")
 }
 
 private final class QARemoteEvents {
@@ -91,6 +120,8 @@ private final class QARemoteEvents {
     let speedChanged = DispatchSemaphore(value: 0)
     let disconnected = DispatchSemaphore(value: 0)
     let pageRefused = DispatchSemaphore(value: 0)
+    let topHeldEdge = DispatchSemaphore(value: 0)
+    let connected = DispatchSemaphore(value: 0)
     private let lock = NSLock()
     private var record: Unrestored = []
     private var edges: [Bool] = []
@@ -104,8 +135,10 @@ private final class QARemoteEvents {
         lock.lock()
         defer { lock.unlock() }
         switch event {
-        case let .connected(_, _, entries): record = entries
-        case let .topHeld(held): edges.append(held)
+        case let .connected(_, _, entries): record = entries; connected.signal()
+        case let .topHeld(held):
+            edges.append(held)
+            if held { topHeldEdge.signal() }
         case .pointerSpeedUnavailable: speedUnavailable.signal()
         case let .pointerSpeed(actual, _): speed = actual; speedChanged.signal()
         case .disconnected: disconnected.signal()
@@ -132,6 +165,7 @@ private final class QARemoteDevice: RemoteDeviceSession {
 
     func checkTransaction() throws { try reports.check() }
     func readReport(_ milliseconds: Int) throws -> [UInt8]? { try reports.read(milliseconds) }
+    func wakeRead() { reports.wake() }
     func close() { reports.end("closed") }
 
     private func bytes(_ value: UInt16) -> [UInt8] { [UInt8(value >> 8), UInt8(value & 0xff)] }

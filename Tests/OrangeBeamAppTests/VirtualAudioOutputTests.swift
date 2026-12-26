@@ -12,8 +12,17 @@ private final class SimulatedPlayback: VirtualAudioPlayback {
     var plays = 0
     var samples: [Float] = []
     var callbacks: [() -> Void] = []
+    var failBind = false
+    var failedBinds = 0
     func matches(_ device: AudioOutputDevice) -> Bool { running && device.uid == uid }
-    func bind(_ device: AudioOutputDevice) throws { starts += 1; running = true }
+    func bind(_ device: AudioOutputDevice) throws {
+        starts += 1
+        if failBind {
+            failedBinds += 1
+            throw VirtualAudioOutputError.configureFailed("simulated bind failure")
+        }
+        running = true
+    }
     func play() { plays += 1; playing = true }
     func flush() { playing = false }
     func stop() { flush(); running = false }
@@ -74,7 +83,7 @@ func runVirtualAudioOutputTests() {
 
     runTest("verified route, bounded backlog and session isolation") {
         let route = SimulatedPlayback()
-        let output = VirtualAudioOutput(makePlayback: { route })
+        let output = VirtualAudioOutput(makePlayback: { route }, deviceExists: { _ in true }, installSystemListeners: false)
         let device = AudioOutputDevice(id: 1, uid: route.uid, name: "Renamed")
         defer { output.stop() }
         check(!output.beginSession())
@@ -89,15 +98,14 @@ func runVirtualAudioOutputTests() {
             try output.configure(device: device)
         } catch { check(false, "simulation failed \(error)"); return }
         checkEqual(route.starts, 2)
-        check(output.isReady && output.beginSession())
+        check(output.isConfigured && !output.isReady, "idle output must keep the engine stopped")
+        check(output.beginSession())
         route.running = false
         check(!output.isReady)
         route.running = true
         route.uid = "speaker"
-        let plays = route.plays
         check(!output.isReady && output.beginSession())
         for _ in 0..<1000 { output.enqueue(samples: [-1]) }
-        checkEqual(route.plays, plays)
         check(route.samples.isEmpty && !route.playing)
         check(output.beginSession())
         for _ in 0..<1000 { output.enqueue(samples: [16384]) }
@@ -141,6 +149,99 @@ func runVirtualAudioOutputTests() {
         checkEqual(route.starts, starts)
         checkEqual(releases, 2)
         check(!output.isReady && !output.beginSession())
+    }
+
+    runTest("idle audio output stops engine without periodic watchdog") {
+        let route = SimulatedPlayback()
+        let output = VirtualAudioOutput(makePlayback: { route }, deviceExists: { _ in true }, installSystemListeners: false)
+        let device = AudioOutputDevice(id: 1, uid: route.uid, name: "OrangeBeam 2ch")
+        defer { output.stop() }
+        do { try output.configure(device: device) } catch { check(false, "configure failed \(error)"); return }
+        check(output.isConfigured && !output.isReady)
+        let starts = route.starts
+        route.running = false
+        route.playing = false
+        RunLoop.main.run(until: Date().addingTimeInterval(2.2))
+        check(route.starts == starts, "idle audio must not poll or rebind")
+        check(output.beginSession(), "session must start the engine on demand")
+        check(output.isReady)
+    }
+
+    runTest("audio drain completes before the engine stops") {
+        let route = SimulatedPlayback()
+        let output = VirtualAudioOutput(makePlayback: { route }, deviceExists: { _ in true }, installSystemListeners: false)
+        let device = AudioOutputDevice(id: 1, uid: route.uid, name: "OrangeBeam 2ch")
+        defer { output.stop() }
+        do { try output.configure(device: device) } catch { check(false, "configure failed \(error)"); return }
+        check(output.beginSession())
+        output.enqueue(samples: [16384, 16384])
+        checkEqual(route.samples.count, 1)
+        var released = 0
+        output.endSession { released += 1 }
+        check(output.isReady, "engine must stay running while the tail drains")
+        checkEqual(released, 0)
+        route.callbacks.last?()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        checkEqual(released, 1)
+        check(!output.isReady, "engine stops after the tail drains")
+    }
+
+    runTest("audio stop after a failed tail leaves the engine stopped") {
+        let route = SimulatedPlayback()
+        let output = VirtualAudioOutput(makePlayback: { route }, deviceExists: { _ in true }, installSystemListeners: false)
+        let device = AudioOutputDevice(id: 1, uid: route.uid, name: "OrangeBeam 2ch")
+        defer { output.stop() }
+        do { try output.configure(device: device) } catch { check(false, "configure failed \(error)"); return }
+        check(output.beginSession())
+        output.enqueue(samples: [16384])
+        route.running = false
+        var released = 0
+        output.endSession { released += 1 }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.6))
+        checkEqual(released, 1)
+        check(!output.isReady, "engine must not stay running after an idle recovery")
+    }
+
+    runTest("audio recovery retries are bounded") {
+        let route = SimulatedPlayback()
+        let output = VirtualAudioOutput(makePlayback: { route }, deviceExists: { _ in true }, installSystemListeners: false)
+        let device = AudioOutputDevice(id: 1, uid: route.uid, name: "OrangeBeam 2ch")
+        defer { output.stop() }
+        do { try output.configure(device: device) } catch { check(false, "configure failed \(error)"); return }
+        route.failBind = true
+        check(output.beginSession())
+        check(!output.isReady)
+        output.enqueue(samples: [1, 2, 3])
+        RunLoop.main.run(until: Date().addingTimeInterval(1.2))
+        let attempts = route.failedBinds
+        check(attempts >= 1 && attempts <= 6, "retries must be bounded, got \(attempts)")
+        RunLoop.main.run(until: Date().addingTimeInterval(2.4))
+        check(route.failedBinds == attempts, "no periodic retry after the bound is exhausted")
+    }
+
+    runTest("audio device events reconfigure and listeners are removed") {
+        let route = SimulatedPlayback()
+        var present = true
+        let output = VirtualAudioOutput(makePlayback: { route }, deviceExists: { _ in present }, installSystemListeners: false)
+        let device = AudioOutputDevice(id: 1, uid: route.uid, name: "OrangeBeam 2ch")
+        defer { output.stop() }
+        var changes = 0
+        output.startMonitoring { changes += 1 }
+        do { try output.configure(device: device) } catch { check(false, "configure failed \(error)"); return }
+        output.handleDeviceListChange()
+        checkEqual(changes, 1)
+        check(output.isConfigured)
+        present = false
+        output.handleDeviceListChange()
+        checkEqual(changes, 2)
+        check(!output.isConfigured && !output.isReady)
+        present = true
+        do { try output.configure(device: device) } catch { check(false, "reconfigure failed \(error)"); return }
+        check(output.isConfigured)
+        output.stop()
+        let before = changes
+        output.handleDeviceListChange()
+        check(changes == before, "stopped output must not notify")
     }
 
     runTest("virtual audio output level percent clamping") {

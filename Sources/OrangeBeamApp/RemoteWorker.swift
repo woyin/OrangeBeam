@@ -93,12 +93,26 @@ private final class RemoteInbox {
     private let lock = NSLock()
     private var commands: [RemoteCommand] = []
     private var closed = false
+    private var onWake: (() -> Void)?
+
+    /// Interrupts the worker's idle HID read so a queued command, stop or
+    /// close is handled without waiting for the idle timeout.
+    func setOnWake(_ wake: @escaping () -> Void) {
+        lock.lock()
+        onWake = wake
+        lock.unlock()
+    }
 
     func push(_ command: RemoteCommand) -> Bool {
         lock.lock()
-        defer { lock.unlock() }
-        guard !closed else { return false }
+        guard !closed else {
+            lock.unlock()
+            return false
+        }
         commands.append(command)
+        let wake = onWake
+        lock.unlock()
+        wake?()
         return true
     }
 
@@ -114,7 +128,9 @@ private final class RemoteInbox {
         lock.lock()
         closed = true
         commands.removeAll()
+        let wake = onWake
         lock.unlock()
+        wake?()
     }
 }
 
@@ -406,6 +422,7 @@ private final class RemoteRun {
             guard !stop.isSet else { return finish(failure: nil) }
             let session = try open()
             self.session = session
+            inbox.setOnWake { [weak self] in self?.session?.wakeRead() }
             try configure(session)
             try runLoop(session)
         } catch let error {
@@ -532,6 +549,11 @@ private final class RemoteRun {
 
     // MARK: Main loop
 
+    /// Connected-idle poll interval. Button reports still arrive immediately
+    /// through the input callback; commands, stop and Secure Input wake the
+    /// read through `wakeRead()`, so only the periodic re-check slows down.
+    private static let idleReadMilliseconds = 750
+
     private func runLoop(_ session: RemoteDeviceSession) throws {
         var paused = false
         // Read at once, then every five minutes; the device reports coarse steps.
@@ -577,7 +599,7 @@ private final class RemoteRun {
                 notify(.message("安全输入已关闭，Spotlight 已恢复。"))
             }
 
-            guard let bytes = try session.readReport(100) else { continue }
+            guard let bytes = try session.readReport(Self.idleReadMilliseconds) else { continue }
             handleKeyboard(bytes)
             if let report = try? Report.parse(bytes) {
                 buttons?.handle(report)

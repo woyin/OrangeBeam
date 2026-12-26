@@ -53,9 +53,9 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
     /// CADisplayLink needs macOS 14, so the stored reference stays untyped.
     private var displayLink: AnyObject?
     private var displayLinkScreenID: UInt32?
-    private var screenCheckAt: Date = .distantPast
-    private var panelRefreshAt: Date = .distantPast
-    private var permissionRefreshAt: Date = .distantPast
+    private var screenObserver: NSObjectProtocol?
+    private var wakeObserver: NSObjectProtocol?
+    private var clockObserver: NSObjectProtocol?
     private let toast = ToastPresenter()
     private let updates = UpdateCoordinator()
     private var exitAfter: Double?
@@ -140,6 +140,8 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
         remote.environment = self
         countdown.environment = self
         updates.environment = self
+        updates.onScheduleChange = { [weak self] in self?.scheduleMaintenance() }
+        remote.reconnectDeadlineChanged = { [weak self] _ in self?.scheduleMaintenance() }
         updates.start(now: now)
         talkTimer.environment = self
         talkTimer.load(timers: settings.timers)
@@ -187,6 +189,7 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
             requestRequiredPermissionsIfNeeded()
         }
         installSignalWakeups()
+        installSystemObservers()
         tick()
     }
 
@@ -211,6 +214,7 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
         closing = true
         stopTimers()
         retireSignalWakeups()
+        retireSystemObservers()
         cursor.setHidden(false)
         hotkeys = nil
         capture.stop()
@@ -262,6 +266,59 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
         signalSources.removeAll()
     }
 
+    private func installSystemObservers() {
+        screenObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.screenParametersChanged()
+        }
+        clockObserver = NotificationCenter.default.addObserver(
+            forName: .NSSystemClockDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.tick()
+        }
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.systemDidWake()
+        }
+    }
+
+    private func retireSystemObservers() {
+        if let screenObserver {
+            NotificationCenter.default.removeObserver(screenObserver)
+            self.screenObserver = nil
+        }
+        if let clockObserver {
+            NotificationCenter.default.removeObserver(clockObserver)
+            self.clockObserver = nil
+        }
+        if let wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
+            self.wakeObserver = nil
+        }
+    }
+
+    private func screenParametersChanged() {
+        guard !closing else { return }
+        stopDisplayLoop()
+        overlays?.refreshScreens(state: presentation)
+        tick()
+    }
+
+    private func systemDidWake() {
+        guard !closing else { return }
+        stopDisplayLoop()
+        overlays?.refreshScreens(state: presentation)
+        tick()
+    }
+
     private func checkTermination() -> Bool {
         guard !closing else { return false }
         let now = self.now
@@ -272,21 +329,22 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
         return false
     }
 
-    /// Schedule one low-frequency maintenance wakeup at the next exact deadline
-    /// or at the idle cap, whichever comes first.
+    /// Arm one maintenance wakeup at the earliest exact deadline. With no
+    /// pending deadline the timer is left invalidated so an idle app sleeps.
     private func scheduleMaintenance() {
         maintenanceTimer?.invalidate()
         maintenanceTimer = nil
         guard !closing else { return }
-        let delay = maintenanceDelay()
+        guard let delay = maintenanceDelay() else { return }
         let timer = Timer(timeInterval: max(delay, 0), repeats: false) { [weak self] _ in
             self?.maintenanceTimerFired()
         }
+        timer.tolerance = min(FrameSchedule.maintenanceTolerance, max(delay * 0.05, 0))
         RunLoop.main.add(timer, forMode: .common)
         maintenanceTimer = timer
     }
 
-    private func maintenanceDelay() -> TimeInterval {
+    private func maintenanceDelay() -> TimeInterval? {
         let now = self.now
         let dateNow = Date()
         var deadlines: [Double?] = [exitAfter]
@@ -297,15 +355,11 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
             timers: settings.timers
         ))
         if toast.isShowing {
-            deadlines.append(now + max(toast.expiresAt.timeIntervalSince(dateNow), 0))
+            deadlines.append(FrameSchedule.monotonicDeadline(toast.expiresAt, dateNow: dateNow, now: now))
         }
-        if let panel, panel.window.isVisible {
-            deadlines.append(now + max(panelRefreshAt.timeIntervalSince(dateNow), 0))
-        }
-        deadlines.append(now + max(1.0 - dateNow.timeIntervalSince(screenCheckAt), 0))
-        if initialDemo == nil && remote.isEnabled && remote.autoReconnect && !remote.hasSession {
-            deadlines.append(now + FrameSchedule.reconnectInterval)
-        }
+        deadlines.append(updates.nextCheckDeadline)
+        deadlines.append(FrameSchedule.monotonicDeadline(remote.nextReconnectAt, dateNow: dateNow, now: now))
+        deadlines.append(presentation.nextVisibilityDeadline(after: now))
         return FrameSchedule.nextDelay(now: now, deadlines: deadlines)
     }
 
@@ -324,21 +378,10 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
         remote.maybeReconnect()
         updates.maybeCheck(settings: settings)
 
-        if let panel, panel.window.isVisible, dateNow >= panelRefreshAt {
-            panelRefreshAt = dateNow.addingTimeInterval(1.0)
-            // Privacy queries block the main thread on tccd; only refresh them
-            // when no effect is on screen and at most every ten seconds.
-            let effectOnScreen = presentation.active(now) || presentation.blackout
-            let permissions = !effectOnScreen && dateNow >= permissionRefreshAt
-            if permissions {
-                permissionRefreshAt = dateNow.addingTimeInterval(10.0)
-            }
-            refreshPanel(permissions: permissions)
-        }
-
-        if dateNow.timeIntervalSince(screenCheckAt) >= 1.0 {
-            screenCheckAt = dateNow
-            overlays?.refreshScreens(state: presentation)
+        if let panel, panel.window.isVisible {
+            // Countdown/timer deadlines wake this path once per second while
+            // dynamic; otherwise panel updates are driven by events.
+            refreshPanel(permissions: false)
         }
 
         if let error = capture.error {
@@ -881,6 +924,7 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
         saveSettings()
         if mode != .off {
             toast.show("⏱ 屏幕提醒示例：显示 5 秒")
+            scheduleMaintenance()
         }
     }
 
@@ -939,8 +983,9 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
     func panelUpdateFrequencyChanged(_ mode: UpdateCheck) {
         settings.updateCheck = mode
         saveSettings()
-        // Re-evaluate soon, so switching to a shorter interval takes effect.
+        // Re-evaluate now, so switching to a shorter interval takes effect.
         updates.rescheduleNow()
+        tick()
     }
 
     func panelSpotlightEnabledChanged(_ enabled: Bool) {
@@ -1086,7 +1131,11 @@ extension AppController: TalkTimerEnvironment {
         remote.vibrate(reminder: reminder)
     }
     func showTalkTimerToast(_ text: String) { toast.show(text) }
-    func refreshTalkTimerPanel() { refreshPanel(permissions: false) }
+    func refreshTalkTimerPanel() {
+        refreshPanel(permissions: false)
+        // Starting or stopping the timer changes the maintenance deadline.
+        scheduleMaintenance()
+    }
     func updateTalkTimerDisplay(seconds: UInt64?) {
         menuBar?.setTimerElapsed(seconds: seconds)
     }
@@ -1171,6 +1220,7 @@ extension AppController: RemoteSessionEnvironment {
         // Always already showed it when the timer fired.
         if settings.screenReminder == .onVibrationFailure {
             toast.show(reminder)
+            scheduleMaintenance()
         }
         setMessage("\(reminder)（振动失败）")
     }

@@ -72,6 +72,22 @@ final class UpdateChecker {
     private(set) var updateDueAt: TimeInterval = 0
     /// Shared callback for every finished check, in addition to per-call ones.
     var onResult: ((Result<Outcome, Error>) -> Void)?
+    /// Exact monotonic deadline (same clock as `maybeCheck(now:)`) for the next
+    /// scheduled check. Nil when no wakeup is needed: auto checks are off, a
+    /// demo session is active, or a check is already running.
+    private(set) var nextCheckDeadline: TimeInterval?
+    /// Called on the main thread whenever `nextCheckDeadline` changes.
+    var onScheduleChange: (() -> Void)?
+
+    private struct ScheduleInput {
+        let mode: UpdateCheck
+        let lastUpdateCheck: UInt64?
+        let isDemo: Bool
+        let now: TimeInterval
+        let unixNow: UInt64
+    }
+
+    private var scheduleInput: ScheduleInput?
 
     init(
         currentVersion: Version = UpdateChecker.packageVersion,
@@ -136,6 +152,7 @@ final class UpdateChecker {
             return false
         }
         isChecking = true
+        recomputeDeadline()
         attempt(1, manual: manual, completion: completion)
         return true
     }
@@ -230,6 +247,7 @@ final class UpdateChecker {
             let outcome: Result<Outcome, Error> = .failure(error)
             completion?(outcome)
             onResult?(outcome)
+            recomputeDeadline()
         case let .success(releases):
             isChecking = false
             lastFailure = nil
@@ -238,6 +256,7 @@ final class UpdateChecker {
             let report: Result<Outcome, Error> = .success(outcome)
             completion?(report)
             onResult?(report)
+            recomputeDeadline()
         }
     }
 
@@ -245,11 +264,26 @@ final class UpdateChecker {
     /// and after any finished check, including manual failures.
     func deferNextCheck(now: TimeInterval, delay: TimeInterval = UpdateChecker.duePeriod) {
         updateDueAt = now + delay
+        recomputeDeadline()
     }
 
     /// Re-evaluate the configured interval on the next frame.
     func rescheduleNow() {
         updateDueAt = 0
+        recomputeDeadline()
+    }
+
+    /// Recompute `nextCheckDeadline` from the latest settings and clocks
+    /// without starting a check. Used after a finished check, a wall-clock
+    /// change or a wake so the scheduler can arm the exact next deadline.
+    func refreshSchedule(
+        now: TimeInterval,
+        settings: Settings,
+        unixNow: UInt64,
+        isDemo: Bool = false
+    ) {
+        updateScheduleInput(now: now, settings: settings, unixNow: unixNow, isDemo: isDemo)
+        recomputeDeadline()
     }
 
     /// Scheduled check, evaluated at most once per due period. Without a demo
@@ -262,12 +296,15 @@ final class UpdateChecker {
         isDemo: Bool = false,
         completion: ((Result<Outcome, Error>) -> Void)? = nil
     ) -> Bool {
+        updateScheduleInput(now: now, settings: settings, unixNow: unixNow, isDemo: isDemo)
         if now < updateDueAt || isDemo {
+            recomputeDeadline()
             return false
         }
         // A manual check that is still running becomes the successful check when
         // it ends; do not schedule another one behind it.
         if isChecking {
+            recomputeDeadline()
             return false
         }
         let due = settings.updateCheck.isDue(
@@ -277,8 +314,64 @@ final class UpdateChecker {
         // Never retry faster than this, whether the check never started or failed.
         updateDueAt = now + Self.duePeriod
         if due {
-            return check(manual: false, completion: completion)
+            let started = check(manual: false, completion: completion)
+            recomputeDeadline()
+            return started
         }
+        recomputeDeadline()
         return false
+    }
+
+    private func updateScheduleInput(
+        now: TimeInterval,
+        settings: Settings,
+        unixNow: UInt64,
+        isDemo: Bool
+    ) {
+        scheduleInput = ScheduleInput(
+            mode: settings.updateCheck,
+            lastUpdateCheck: settings.lastUpdateCheck,
+            isDemo: isDemo,
+            now: now,
+            unixNow: unixNow
+        )
+    }
+
+    /// Interval for a mode; mirrors `UpdateCheck.intervalSeconds` in OrangeBeamCore.
+    private static func intervalSeconds(for mode: UpdateCheck) -> UInt64? {
+        let day: UInt64 = 24 * 60 * 60
+        switch mode {
+        case .off: return nil
+        case .daily: return day
+        case .weekly: return 7 * day
+        case .monthly: return 30 * day
+        }
+    }
+
+    private func recomputeDeadline() {
+        let deadline = computeNextCheckDeadline()
+        guard deadline != nextCheckDeadline else { return }
+        nextCheckDeadline = deadline
+        onScheduleChange?()
+    }
+
+    private func computeNextCheckDeadline() -> TimeInterval? {
+        guard let input = scheduleInput else {
+            // Before the first settings snapshot only the gate is known.
+            return updateDueAt > 0 ? updateDueAt : 0
+        }
+        if input.isDemo || isChecking { return nil }
+        guard let interval = Self.intervalSeconds(for: input.mode) else { return nil }
+        // A cleared or overdue gate means an evaluation should run immediately.
+        if updateDueAt <= input.now { return input.now }
+        // A failure retries after the due-period backoff, never earlier.
+        if lastFailure != nil { return updateDueAt }
+        guard let last = input.lastUpdateCheck else { return updateDueAt }
+        // A clock that moved backwards past the last check counts as due.
+        if input.unixNow < last { return updateDueAt }
+        let elapsed = input.unixNow - last
+        if elapsed >= interval { return updateDueAt }
+        let remaining = TimeInterval(interval - elapsed)
+        return max(updateDueAt, input.now + remaining)
     }
 }

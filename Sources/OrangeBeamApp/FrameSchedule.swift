@@ -5,14 +5,12 @@ import OrangeBeamCore
 /// from high-rate display frames.
 ///
 /// Display frames only run while something is visibly animating. Maintenance
-/// runs at most once per second while idle, or earlier when an exact deadline
-/// (exit, countdown transition, timer reminder, toast expiry, panel refresh,
-/// screen check, reconnect retry) is due.
+/// runs only when an exact deadline (exit, countdown transition, timer
+/// reminder, toast expiry, update check, reconnect retry, preview/flash end)
+/// is due; an idle app keeps no maintenance timer armed at all.
 enum FrameSchedule {
-    /// Longest gap between idle maintenance wakeups.
-    static let idleInterval: TimeInterval = 1.0
-    /// Poll cadence while a disconnected remote is retrying.
-    static let reconnectInterval: TimeInterval = 0.25
+    /// Tolerance applied to maintenance timers so the OS can coalesce wakeups.
+    static let maintenanceTolerance: TimeInterval = 0.05
     static let defaultRefreshRate: Double = 60.0
     static let minimumRefreshRate: Double = 30.0
     static let maximumRefreshRate: Double = 240.0
@@ -21,7 +19,7 @@ enum FrameSchedule {
     struct Plan: Equatable {
         let displayActive: Bool
         let displayInterval: TimeInterval
-        let maintenanceDelay: TimeInterval
+        let maintenanceDelay: TimeInterval?
     }
 
     /// Clamp a screen refresh rate to the range the fallback timer supports.
@@ -40,32 +38,34 @@ enum FrameSchedule {
         now: Double,
         displayActive: Bool,
         refreshRate: Double,
-        deadlines: [Double?],
-        idleInterval: TimeInterval = FrameSchedule.idleInterval
+        deadlines: [Double?]
     ) -> Plan {
         Plan(
             displayActive: displayActive,
             displayInterval: displayInterval(refreshRate: refreshRate),
-            maintenanceDelay: nextDelay(now: now, deadlines: deadlines, idleInterval: idleInterval)
+            maintenanceDelay: nextDelay(now: now, deadlines: deadlines)
         )
     }
 
-    /// Delay until the next maintenance wakeup: the earliest future deadline,
-    /// capped by the idle interval. A deadline at or before `now` returns zero
-    /// so due work runs immediately.
-    static func nextDelay(
-        now: Double,
-        deadlines: [Double?],
-        idleInterval: TimeInterval = FrameSchedule.idleInterval
-    ) -> TimeInterval {
-        var delay = max(idleInterval, 0)
+    /// Delay until the next maintenance wakeup: the earliest future deadline.
+    /// Returns nil when no deadline is pending, so no timer is armed while idle.
+    /// A deadline at or before `now` returns zero so due work runs immediately.
+    static func nextDelay(now: Double, deadlines: [Double?]) -> TimeInterval? {
+        var delay: TimeInterval?
         for case let deadline? in deadlines {
             guard deadline.isFinite else { continue }
             let remaining = deadline - now
             if remaining <= 0 { return 0 }
-            delay = min(delay, remaining)
+            delay = min(delay ?? remaining, remaining)
         }
-        return max(delay, 0)
+        return delay.map { max($0, 0) }
+    }
+
+    /// Convert a wall-clock deadline into the monotonic timeline used by
+    /// maintenance scheduling. Past deadlines become due immediately.
+    static func monotonicDeadline(_ deadline: Date?, dateNow: Date, now: Double) -> Double? {
+        guard let deadline else { return nil }
+        return now + max(deadline.timeIntervalSince(dateNow), 0)
     }
 
     /// Next whole-second boundary strictly after `now`.

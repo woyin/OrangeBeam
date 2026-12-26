@@ -73,40 +73,50 @@ func qaCountdownCoordinator() throws {
     coordinator.start(seconds: 150)
     try require(environment.recorded.last == 150, "manual seconds were not recorded")
     environment.now += 20
+    let framesBeforePause = environment.frames
     coordinator.overlay.onTogglePause?()
     guard case let .paused(seconds) = coordinator.currentState else {
         throw MessageError("CountdownCoordinator QA: pause did not reach paused state")
     }
     try require(abs(seconds - 130) < 0.001, "pause lost elapsed time")
+    try require(environment.frames > framesBeforePause, "pause did not re-arm the shell scheduler")
     environment.now += 100
     coordinator.update(now: environment.now)
     try require(coordinator.currentState == .paused(seconds: 130), "paused clock kept running")
+    let framesBeforeRestart = environment.frames
     coordinator.overlay.onRestart?()
     guard case let .running(deadline) = coordinator.currentState else {
         throw MessageError("CountdownCoordinator QA: restart did not resume running")
     }
     try require(abs(deadline - (environment.now + 150)) < 0.001, "restart did not reuse the started duration")
+    try require(environment.frames > framesBeforeRestart, "restart did not re-arm the shell scheduler")
 
+    let framesBeforeAdjust = environment.frames
     coordinator.overlay.onAdjustMinutes?(-1)
     guard case let .running(adjusted) = coordinator.currentState else {
         throw MessageError("CountdownCoordinator QA: minute adjustment lost running state")
     }
     try require(abs(adjusted - (environment.now + 90)) < 0.001, "minute adjustment did not change the deadline")
+    try require(environment.frames > framesBeforeAdjust, "minute adjustment did not re-arm the shell scheduler")
 
     environment.pageKeyRequests = []
     coordinator.toggle()
     coordinator.pageKeysChanged(.diverted)
+    let framesBeforeCancel = environment.frames
     coordinator.cancel()
     try require(coordinator.currentState == .idle && coordinator.pageKeys == .native,
                 "cancel did not return to idle and release page keys")
     try require(environment.pageKeyRequests == [false], "cancel did not release the active diversion")
+    try require(environment.frames > framesBeforeCancel, "cancel did not re-arm the shell scheduler")
 
     environment.pageKeyRequests = []
     environment.acceptsPageKeys = false
     coordinator.toggle()
     try require(coordinator.pageKeys == .refused, "refused takeover was not recorded")
+    let framesBeforeReconnect = environment.frames
     coordinator.remoteConnected()
     try require(coordinator.pageKeys == .native, "reconnect did not allow a takeover retry")
+    try require(environment.frames > framesBeforeReconnect, "reconnect did not re-arm the shell scheduler")
     environment.acceptsPageKeys = true
     coordinator.update(now: environment.now)
     try require(environment.pageKeyRequests.last == true && coordinator.pageKeys == .requesting,

@@ -14,13 +14,22 @@ extension XiaomiBluetoothBridge: VoiceSessionBridge {}
 
 protocol VoiceSessionAudio: AnyObject {
     var isReady: Bool { get }
+    /// Device is bound and present, even if the engine is idle.
+    var isConfigured: Bool { get }
     var levelPercent: Int { get set }
     func configure(deviceID: UInt32) throws
     @discardableResult func beginSession() -> Bool
     func enqueue(samples: [Int16])
     func endSession(completion: @escaping () -> Void)
     func playTestTone(duration: Double)
+    func startMonitoring(_ onChange: @escaping () -> Void)
+    func releaseDevice()
     func stop()
+}
+extension VoiceSessionAudio {
+    var isConfigured: Bool { isReady }
+    func startMonitoring(_ onChange: @escaping () -> Void) {}
+    func releaseDevice() { stop() }
 }
 extension VirtualAudioOutput: VoiceSessionAudio {}
 

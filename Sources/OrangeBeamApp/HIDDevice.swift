@@ -106,6 +106,15 @@ protocol RemoteDeviceSession: AnyObject {
     func write(_ bytes: [UInt8]) throws
     func checkTransaction() throws
     func close()
+    /// Interrupts a blocked `readReport` so the worker can re-check stop,
+    /// inbox and Secure Input state. Must be a requirement (not only an
+    /// extension method) so existential calls reach the real session.
+    func wakeRead()
+}
+
+extension RemoteDeviceSession {
+    /// Sessions without an interruptible read keep their timeout unchanged.
+    func wakeRead() {}
 }
 
 /// Overflow ends the stream instead of silently dropping a button transition.
@@ -114,6 +123,9 @@ final class HIDReportQueue {
     private let condition = NSCondition()
     private var pending: [[UInt8]] = []
     private var failure: String?
+    /// Set by `wake()`; consumed by the next `read` so a wake that lands just
+    /// before the wait starts cannot be lost.
+    private var wakePending = false
 
     func receive(_ bytes: [UInt8]) {
         condition.lock()
@@ -133,6 +145,15 @@ final class HIDReportQueue {
         condition.unlock()
     }
 
+    /// Wakes a blocked `read` early. It returns nil unless a report is queued,
+    /// so callers still drain the inbox before waiting again.
+    func wake() {
+        condition.lock()
+        wakePending = true
+        condition.broadcast()
+        condition.unlock()
+    }
+
     private func endLocked(_ reason: String) {
         failure = reason
         pending.removeAll()
@@ -149,9 +170,10 @@ final class HIDReportQueue {
         condition.lock()
         defer { condition.unlock() }
         let deadline = Date().addingTimeInterval(Double(max(milliseconds, 1)) / 1000)
-        while pending.isEmpty && failure == nil {
+        while pending.isEmpty && failure == nil && !wakePending {
             if !condition.wait(until: deadline) { break }
         }
+        wakePending = false
         if let failure { throw MessageError(failure) }
         return pending.isEmpty ? nil : pending.removeFirst()
     }
@@ -276,6 +298,10 @@ final class HIDDeviceSession: RemoteDeviceSession {
 
     func readReport(_ milliseconds: Int) throws -> [UInt8]? {
         try reports.read(milliseconds)
+    }
+
+    func wakeRead() {
+        reports.wake()
     }
 
     func checkTransaction() throws {

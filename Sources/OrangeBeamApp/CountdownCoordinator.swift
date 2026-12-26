@@ -85,6 +85,7 @@ final class CountdownCoordinator {
         overlay.hide()
         syncPageKeys()
         environment?.refreshCountdownPanel()
+        environment?.advanceCountdownFrame()
     }
 
     func start(seconds: UInt32) {
@@ -168,6 +169,9 @@ final class CountdownCoordinator {
     func remoteConnected() {
         if pageKeys == .refused && state.wantsPageKeys() {
             pageKeys = .native
+            // Retry the page-key takeover on the next frame instead of
+            // waiting for the setup deadline.
+            environment?.advanceCountdownFrame()
         }
     }
 
@@ -207,5 +211,7 @@ final class CountdownCoordinator {
         guard let environment else { return }
         update(now: environment.now)
         environment.refreshCountdownPanel()
+        // Pause/resume/restart change the countdown deadline; re-arm the shell.
+        environment.advanceCountdownFrame()
     }
 }

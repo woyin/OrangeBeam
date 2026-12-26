@@ -3,6 +3,104 @@ import Foundation
 @testable import OrangeBeamAppKit
 import OrangeBeamCore
 
+private final class WeakBox<T: AnyObject> {
+    weak var value: T?
+    init(_ value: T) { self.value = value }
+}
+
+private final class RecordingXiaomiMonitorDelegate: XiaomiHIDMonitorDelegate {
+    var events: [String] = []
+    func xiaomiMonitor(_ monitor: XiaomiHIDMonitor, didChange state: XiaomiHIDConnectionState) {
+        events.append("state:\(state)")
+    }
+    func xiaomiMonitor(_ monitor: XiaomiHIDMonitor, didPress button: XiaomiButton) {
+        events.append("press:\(button.rawValue)")
+    }
+    func xiaomiMonitor(_ monitor: XiaomiHIDMonitor, didRelease button: XiaomiButton) {
+        events.append("release:\(button.rawValue)")
+    }
+    func xiaomiMonitorVoiceKey(_ monitor: XiaomiHIDMonitor, pressed: Bool) {
+        events.append("voice:\(pressed)")
+    }
+}
+
+/// 假设备：拦截全部设备级 IOKit 调用，并保留每次注册的回调上下文，
+/// 以便按 IOKit 的行为在注销/重开后补投递输入报告。
+private final class FakeHIDDevice {
+    struct Registration {
+        let handle: UnsafeMutableRawPointer
+        let callback: IOHIDReportCallback
+        let context: UnsafeMutableRawPointer
+        let buffer: UnsafeMutablePointer<UInt8>
+        let length: Int
+    }
+
+    // 非空占位句柄；所有 IOKit 调用都经 hooks 拦截，不会解引用它。
+    let ref = UnsafeMutableRawPointer(bitPattern: 0x1000)!
+    private(set) var registrations: [Registration] = []
+    private(set) var openCount = 0
+    private(set) var closeCount = 0
+    private(set) var maxSizeCalls = 0
+    private(set) var scheduleCount = 0
+    private(set) var unscheduleCount = 0
+    var scheduled = false
+    var defaultReportSize = 64
+    var reportSizes: [UInt: Int] = [:]
+
+    var hooks: XiaomiHIDDeviceHooks {
+        var hooks = XiaomiHIDDeviceHooks()
+        hooks.open = { [weak self] _, _ in self?.openCount += 1; return kIOReturnSuccess }
+        hooks.close = { [weak self] _ in self?.closeCount += 1 }
+        hooks.stringProperty = { _, _ in "小米遥控器" }
+        hooks.maxInputReportSize = { [weak self] handle in
+            self?.maxSizeCalls += 1
+            return self?.reportSizes[UInt(bitPattern: handle)] ?? self?.defaultReportSize ?? 64
+        }
+        hooks.registerReport = { [weak self] handle, buffer, length, callback, context in
+            // 注销（callback == nil）不会撤销已经登记的条目，这里保留旧条目。
+            guard let callback, let context else { return }
+            self?.registrations.append(Registration(handle: handle, callback: callback, context: context, buffer: buffer, length: length))
+        }
+        hooks.schedule = { [weak self] _, _ in self?.scheduled = true; self?.scheduleCount += 1 }
+        hooks.unschedule = { [weak self] _, _ in self?.scheduled = false; self?.unscheduleCount += 1 }
+        return hooks
+    }
+
+    func registration(for handle: UnsafeMutableRawPointer) -> Registration? {
+        registrations.last { $0.handle == handle }
+    }
+
+    /// 投递一次空报告，释放当前按下的按键。
+    func deliverRelease(_ registration: Registration) {
+        registration.buffer[0] = 0
+        registration.buffer[1] = 0
+        registration.callback(
+            registration.context,
+            kIOReturnSuccess,
+            registration.handle,
+            kIOHIDReportTypeInput,
+            1,
+            registration.buffer,
+            2
+        )
+    }
+
+    /// 以该条目登记的发送方（设备句柄）投递一次 F5 语音键按下报告。
+    func deliverPress(_ registration: Registration) {
+        registration.buffer[0] = UInt8(XiaomiVoiceUsage.f5 & 0xFF)
+        registration.buffer[1] = UInt8(XiaomiVoiceUsage.f5 >> 8)
+        registration.callback(
+            registration.context,
+            kIOReturnSuccess,
+            registration.handle,
+            kIOHIDReportTypeInput,
+            1,
+            registration.buffer,
+            2
+        )
+    }
+}
+
 private final class MemoryHID {
     var table: [HIDUsageMapping]
     var writes = 0
@@ -365,5 +463,313 @@ func runXiaomiIntegrationTests() {
         let longSave = buttons(in: longContent).first { $0.title == "保存" }
         longSave?.performClick(nil)
         checkEqual(savedMode, .once)
+    }
+
+    runTest("xiaomi device callback context is reused across reopens and reconnects") {
+        let fake = FakeHIDDevice()
+        let monitor = XiaomiHIDMonitor(hooks: fake.hooks)
+        monitor.running = true
+        monitor.openDevice(fake.ref)
+        guard let first = fake.registrations.first else {
+            check(false, "device callback was not registered")
+            return
+        }
+        let registration = Unmanaged<XiaomiDeviceRegistration>.fromOpaque(first.context).takeUnretainedValue()
+        let weakRegistration = WeakBox(registration)
+
+        // 1000 次 seize 重配式重开（同一设备句柄）
+        for _ in 0..<1000 {
+            monitor.closeDevice()
+            monitor.openDevice(fake.ref)
+        }
+        check(fake.registrations.count == 1, "same handle must reuse one callback entry")
+        check(fake.maxSizeCalls == 1, "report buffer must be allocated once")
+        check(fake.registrations.allSatisfy { $0.buffer == first.buffer && $0.context == first.context },
+              "reopen must reuse the same buffer and context")
+        check(weakRegistration.value === registration, "registration must stay alive")
+
+        // 200 次重连（每次都是新的设备对象句柄）
+        for i in 0..<200 {
+            let handle = UnsafeMutableRawPointer(bitPattern: 0x20000 + i * 0x100)!
+            monitor.closeDevice()
+            monitor.openDevice(handle)
+        }
+        check(fake.maxSizeCalls == 201, "each new device handle is measured once")
+        let bufferCount = Set(fake.registrations.map { UInt(bitPattern: $0.buffer) }).count
+        let contextCount = Set(fake.registrations.map { UInt(bitPattern: $0.context) }).count
+        check(bufferCount == 1, "one buffer per monitor")
+        check(contextCount == 1, "one callback context per monitor")
+        check(weakRegistration.value === registration, "registration identity must not change")
+        // deviceEntries 是假设备按设备对象记录的 IOKit 条目数；自身分配始终为 1 注册/1 上下文/1 缓冲。
+        print("XIAOMI_RESOURCE reopens=1000 reconnects=200 deviceEntries=\(fake.registrations.count) buffers=\(bufferCount) contexts=\(contextCount) maxSizeCalls=\(fake.maxSizeCalls) open=\(fake.openCount) close=\(fake.closeCount)")
+    }
+
+    runTest("xiaomi device callback drops closed and stale-device events") {
+        let fake = FakeHIDDevice()
+        let monitor = XiaomiHIDMonitor(hooks: fake.hooks)
+        let recorder = RecordingXiaomiMonitorDelegate()
+        monitor.delegate = recorder
+        monitor.running = true
+        monitor.openDevice(fake.ref)
+        guard let first = fake.registrations.first else {
+            check(false, "device callback was not registered")
+            return
+        }
+        let weakRegistration = WeakBox(Unmanaged<XiaomiDeviceRegistration>.fromOpaque(first.context).takeUnretainedValue())
+        fake.deliverPress(first)
+        checkEqual(recorder.events.filter { $0 == "voice:true" }.count, 1)
+
+        // 关闭后上下文与缓冲仍存活，迟到回调安全丢弃
+        monitor.closeDevice()
+        check(weakRegistration.value != nil, "callback context must outlive close")
+        let before = recorder.events.count
+        fake.deliverPress(first)
+        check(recorder.events.count == before, "closed device must not deliver")
+
+        // 重连到新设备句柄后，旧设备条目的迟到回调不能进入新绑定
+        let newHandle = UnsafeMutableRawPointer(bitPattern: 0x30000)!
+        monitor.openDevice(newHandle)
+        fake.deliverPress(first)
+        check(recorder.events.count == before, "stale device entry must not reach the new binding")
+        guard let live = fake.registrations.last, live.handle == newHandle else {
+            check(false, "new device handle was not registered")
+            return
+        }
+        fake.deliverPress(live)
+        check(recorder.events.count == before + 1, "live binding must deliver exactly once")
+    }
+
+    runTest("xiaomi duplicate open and stop are idempotent") {
+        let fake = FakeHIDDevice()
+        let monitor = XiaomiHIDMonitor(hooks: fake.hooks)
+        monitor.running = true
+        monitor.openDevice(fake.ref)
+        monitor.openDevice(fake.ref)
+        check(fake.openCount == 1, "duplicate open must be a no-op")
+        check(fake.registrations.count == 1, "duplicate open must not register twice")
+
+        let recorder = RecordingXiaomiMonitorDelegate()
+        monitor.delegate = recorder
+        monitor.stop()
+        check(!monitor.isRunning)
+        let before = recorder.events.count
+        if let reg = fake.registrations.first {
+            fake.deliverPress(reg)
+        }
+        check(recorder.events.count == before, "stopped monitor must not deliver")
+
+        // 停用释放了句柄记录：再次启动时同一句柄需要重新登记
+        let registrationsAfterStop = fake.registrations.count
+        monitor.running = true
+        monitor.openDevice(fake.ref)
+        check(fake.registrations.count == registrationsAfterStop + 1, "restart must register a fresh entry")
+    }
+
+    runTest("xiaomi monitor exit releases the registration") {
+        let fake = FakeHIDDevice()
+        var monitor: XiaomiHIDMonitor? = XiaomiHIDMonitor(hooks: fake.hooks)
+        monitor!.running = true
+        monitor!.openDevice(fake.ref)
+        guard let reg = fake.registrations.first else {
+            check(false, "device callback was not registered")
+            return
+        }
+        let weakRegistration = WeakBox(Unmanaged<XiaomiDeviceRegistration>.fromOpaque(reg.context).takeUnretainedValue())
+        monitor!.stop()
+        monitor = nil
+        check(weakRegistration.value == nil, "registration and report buffer must be released on exit")
+    }
+
+    runTest("xiaomi late removal after new match clears stale handle") {
+        let fake = FakeHIDDevice()
+        let monitor = XiaomiHIDMonitor(hooks: fake.hooks)
+        let recorder = RecordingXiaomiMonitorDelegate()
+        monitor.delegate = recorder
+        monitor.running = true
+        let oldHandle = fake.ref
+        let newHandle = UnsafeMutableRawPointer(bitPattern: 0x40000)!
+        monitor.handleDeviceMatched(handle: oldHandle)
+        guard let oldEntry = fake.registration(for: oldHandle) else {
+            check(false, "old device was not registered")
+            return
+        }
+        let registration = Unmanaged<XiaomiDeviceRegistration>.fromOpaque(oldEntry.context).takeUnretainedValue()
+        checkEqual(registration.registeredHandleCount, 1)
+
+        // 新设备匹配先于旧设备移除回调到达。
+        monitor.handleDeviceMatched(handle: newHandle)
+        check(registration.registeredHandleCount == 2, "both handles are registered until removal")
+        guard let newEntry = fake.registration(for: newHandle) else {
+            check(false, "new device was not registered")
+            return
+        }
+        fake.deliverPress(newEntry)
+        checkEqual(recorder.events.filter { $0 == "voice:true" }.count, 1)
+
+        // 旧设备的迟到移除只能清理旧句柄，不能解绑新设备或丢弃新事件。
+        monitor.handleDeviceRemoved(handle: oldHandle)
+        check(registration.registeredHandleCount == 1, "late removal must clear the stale handle")
+        check(registration.boundDevice == newHandle, "old removal must not unbind the new device")
+        fake.deliverPress(oldEntry)
+        check(recorder.events.filter { $0 == "voice:true" }.count == 1, "stale entry must stay dropped")
+        fake.deliverRelease(newEntry)
+        fake.deliverPress(newEntry)
+        check(recorder.events.filter { $0 == "voice:true" }.count == 2, "new device must keep delivering")
+        checkEqual(recorder.events.filter { $0 == "voice:false" }.count, 1)
+    }
+
+    runTest("xiaomi interleaved matches and late removals stay bounded") {
+        let fake = FakeHIDDevice()
+        let monitor = XiaomiHIDMonitor(hooks: fake.hooks)
+        let recorder = RecordingXiaomiMonitorDelegate()
+        monitor.delegate = recorder
+        monitor.running = true
+        var previous = fake.ref
+        monitor.handleDeviceMatched(handle: previous)
+        guard let firstEntry = fake.registration(for: previous) else {
+            check(false, "first device was not registered")
+            return
+        }
+        let registration = Unmanaged<XiaomiDeviceRegistration>.fromOpaque(firstEntry.context).takeUnretainedValue()
+        let iterations = 1200
+        for i in 0..<iterations {
+            let next = UnsafeMutableRawPointer(bitPattern: 0x50000 + i * 0x10)!
+            monitor.handleDeviceMatched(handle: next)
+            if registration.registeredHandleCount != 2 {
+                check(false, "iteration \(i): expected 2 handles, got \(registration.registeredHandleCount)")
+                return
+            }
+            monitor.handleDeviceRemoved(handle: previous)
+            if registration.registeredHandleCount != 1 {
+                check(false, "iteration \(i): expected 1 handle, got \(registration.registeredHandleCount)")
+                return
+            }
+            guard let entry = fake.registration(for: next) else {
+                check(false, "iteration \(i): new device was not registered")
+                return
+            }
+            fake.deliverPress(entry)
+            fake.deliverRelease(entry)
+            previous = next
+        }
+        check(recorder.events.filter { $0 == "voice:true" }.count == iterations, "each new device delivers one press")
+        check(recorder.events.filter { $0 == "voice:false" }.count == iterations, "each new device delivers one release")
+        monitor.handleDeviceRemoved(handle: previous)
+        check(registration.registeredHandleCount == 0, "all handles are cleared after final removal")
+    }
+
+    runTest("xiaomi reused handle registers a fresh entry only after removal") {
+        let fake = FakeHIDDevice()
+        let monitor = XiaomiHIDMonitor(hooks: fake.hooks)
+        let recorder = RecordingXiaomiMonitorDelegate()
+        monitor.delegate = recorder
+        monitor.running = true
+        let handle = fake.ref
+        monitor.handleDeviceMatched(handle: handle)
+        let initialCount = fake.registrations.count
+        monitor.closeDevice()
+        monitor.openDevice(handle)
+        check(fake.registrations.count == initialCount, "same handle reopen must reuse its entry")
+
+        monitor.handleDeviceRemoved(handle: handle)
+        monitor.handleDeviceMatched(handle: handle)
+        check(fake.registrations.count == initialCount + 1, "reused handle after removal needs a fresh entry")
+        guard let entry = fake.registration(for: handle) else {
+            check(false, "reused handle was not registered")
+            return
+        }
+        fake.deliverPress(entry)
+        check(recorder.events.filter { $0 == "voice:true" }.count == 1, "reused handle must deliver once")
+    }
+
+    runTest("xiaomi same-device reopen delivers input once") {
+        let fake = FakeHIDDevice()
+        let monitor = XiaomiHIDMonitor(hooks: fake.hooks)
+        let recorder = RecordingXiaomiMonitorDelegate()
+        monitor.delegate = recorder
+        monitor.running = true
+        let handle = fake.ref
+        monitor.handleDeviceMatched(handle: handle)
+        guard let entry = fake.registration(for: handle) else {
+            check(false, "device was not registered")
+            return
+        }
+        fake.deliverPress(entry)
+        checkEqual(recorder.events.filter { $0 == "voice:true" }.count, 1)
+        monitor.closeDevice()
+        monitor.openDevice(handle)
+        check(fake.registrations.count == 1, "reopen must not register a second entry")
+        fake.deliverPress(entry)
+        check(recorder.events.filter { $0 == "voice:true" }.count == 2, "reopened device must deliver exactly once")
+    }
+
+    runTest("xiaomi report buffer follows larger device limits") {
+        let fake = FakeHIDDevice()
+        let monitor = XiaomiHIDMonitor(hooks: fake.hooks)
+        let recorder = RecordingXiaomiMonitorDelegate()
+        monitor.delegate = recorder
+        monitor.running = true
+        let smallHandle = fake.ref
+        let largeHandle = UnsafeMutableRawPointer(bitPattern: 0x60000)!
+        let smallerHandle = UnsafeMutableRawPointer(bitPattern: 0x61000)!
+        fake.reportSizes[UInt(bitPattern: largeHandle)] = 4096
+        fake.reportSizes[UInt(bitPattern: smallerHandle)] = 128
+        monitor.handleDeviceMatched(handle: smallHandle)
+        guard let smallEntry = fake.registration(for: smallHandle) else {
+            check(false, "small device was not registered")
+            return
+        }
+        check(smallEntry.length == 64, "first device sizes the buffer to its limit")
+
+        monitor.handleDeviceMatched(handle: largeHandle)
+        guard let largeEntry = fake.registration(for: largeHandle) else {
+            check(false, "large device was not registered")
+            return
+        }
+        check(largeEntry.length == 4096, "larger later device gets a larger buffer")
+        check(largeEntry.buffer != smallEntry.buffer, "growth must allocate a new buffer")
+        check(Set(fake.registrations.map { UInt(bitPattern: $0.buffer) }).count == 2, "old buffer is retained for old entries")
+        fake.deliverPress(largeEntry)
+        check(recorder.events.filter { $0 == "voice:true" }.count == 1, "larger device must deliver input")
+
+        monitor.handleDeviceRemoved(handle: smallHandle)
+        monitor.handleDeviceMatched(handle: smallerHandle)
+        guard let smallerEntry = fake.registration(for: smallerHandle) else {
+            check(false, "smaller device was not registered")
+            return
+        }
+        check(smallerEntry.length == 4096, "buffer is never shrunk")
+        check(smallerEntry.buffer == largeEntry.buffer, "smaller device reuses the grown buffer")
+    }
+
+    runTest("xiaomi stop clears handles and drops late callbacks") {
+        let fake = FakeHIDDevice()
+        let monitor = XiaomiHIDMonitor(hooks: fake.hooks)
+        let recorder = RecordingXiaomiMonitorDelegate()
+        monitor.delegate = recorder
+        monitor.running = true
+        let oldHandle = fake.ref
+        let newHandle = UnsafeMutableRawPointer(bitPattern: 0x70000)!
+        monitor.handleDeviceMatched(handle: oldHandle)
+        monitor.handleDeviceMatched(handle: newHandle)
+        guard let oldEntry = fake.registration(for: oldHandle),
+              let newEntry = fake.registration(for: newHandle) else {
+            check(false, "devices were not registered")
+            return
+        }
+        let registration = Unmanaged<XiaomiDeviceRegistration>.fromOpaque(newEntry.context).takeUnretainedValue()
+        monitor.stop()
+        check(registration.registeredHandleCount == 0, "stop must clear every handle record")
+        let before = recorder.events.count
+        fake.deliverPress(oldEntry)
+        fake.deliverPress(newEntry)
+        monitor.handleDeviceRemoved(handle: oldHandle)
+        monitor.handleDeviceRemoved(handle: newHandle)
+        check(recorder.events.count == before, "stopped monitor must drop late callbacks")
+
+        let countBeforeRestart = fake.registrations.count
+        monitor.running = true
+        monitor.handleDeviceMatched(handle: newHandle)
+        check(fake.registrations.count == countBeforeRestart + 1, "restart must register a fresh entry")
     }
 }

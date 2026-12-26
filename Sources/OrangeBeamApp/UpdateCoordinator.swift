@@ -8,6 +8,8 @@ protocol UpdateChecking: AnyObject {
     var isChecking: Bool { get }
     var availableUpdate: UpdateChecker.AvailableUpdate? { get }
     var lastFailure: String? { get }
+    var nextCheckDeadline: TimeInterval? { get }
+    var onScheduleChange: (() -> Void)? { get set }
     func check(
         manual: Bool,
         completion: ((Result<UpdateChecker.Outcome, Error>) -> Void)?
@@ -21,6 +23,21 @@ protocol UpdateChecking: AnyObject {
     ) -> Bool
     func deferNextCheck(now: TimeInterval, delay: TimeInterval)
     func rescheduleNow()
+    func refreshSchedule(now: TimeInterval, settings: Settings, unixNow: UInt64, isDemo: Bool)
+}
+
+extension UpdateChecking {
+    var nextCheckDeadline: TimeInterval? { nil }
+    var onScheduleChange: (() -> Void)? {
+        get { nil }
+        set {}
+    }
+    func refreshSchedule(
+        now: TimeInterval,
+        settings: Settings,
+        unixNow: UInt64,
+        isDemo: Bool = false
+    ) {}
 }
 
 extension UpdateChecker: UpdateChecking {}
@@ -44,13 +61,50 @@ final class UpdateCoordinator {
     weak var environment: UpdateEnvironment?
     private let checker: UpdateChecking
     private let installedWithHomebrew: () -> Bool
+    private let unixClock: () -> UInt64
+    private var lastSettings: Settings?
+    private var clockObserver: NSObjectProtocol?
+    private var wakeObserver: NSObjectProtocol?
+    private var isFinishingCheck = false
+
+    /// Exact monotonic deadline for the next scheduled check, or nil when no
+    /// wakeup is needed. Safe to read from the maintenance scheduler.
+    private(set) var nextCheckDeadline: TimeInterval?
+    /// Called on the main thread whenever `nextCheckDeadline` changes.
+    var onScheduleChange: (() -> Void)?
 
     init(
         checker: UpdateChecking = UpdateChecker(),
-        installedWithHomebrew: @escaping () -> Bool = UpdateChecker.installedWithHomebrew
+        installedWithHomebrew: @escaping () -> Bool = UpdateChecker.installedWithHomebrew,
+        unixClock: @escaping () -> UInt64 = { UInt64(Date().timeIntervalSince1970) }
     ) {
         self.checker = checker
         self.installedWithHomebrew = installedWithHomebrew
+        self.unixClock = unixClock
+        checker.onScheduleChange = { [weak self] in self?.refreshDeadline() }
+        clockObserver = NotificationCenter.default.addObserver(
+            forName: .NSSystemClockDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.rescheduleAfterClockChange()
+        }
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.rescheduleAfterClockChange()
+        }
+    }
+
+    deinit {
+        if let clockObserver {
+            NotificationCenter.default.removeObserver(clockObserver)
+        }
+        if let wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
+        }
     }
 
     var availableUpdate: UpdateChecker.AvailableUpdate? {
@@ -60,18 +114,24 @@ final class UpdateCoordinator {
     /// Preserve the startup grace period before the first scheduled check.
     func start(now: TimeInterval) {
         checker.deferNextCheck(now: now, delay: 30)
+        refreshDeadline()
     }
 
     func maybeCheck(settings: Settings) {
-        guard let environment, !environment.updateIsClosing else { return }
+        guard let environment, !environment.updateIsClosing else {
+            refreshDeadline()
+            return
+        }
+        lastSettings = settings
         _ = checker.maybeCheck(
             now: environment.updateClock,
             settings: settings,
-            unixNow: UInt64(Date().timeIntervalSince1970),
+            unixNow: unixClock(),
             isDemo: environment.updateIsDemo
         ) { [weak self] result in
             self?.finish(result, manual: false)
         }
+        refreshDeadline()
     }
 
     func menuAction() {
@@ -86,6 +146,7 @@ final class UpdateCoordinator {
 
     func rescheduleNow() {
         checker.rescheduleNow()
+        refreshDeadline()
     }
 
     /// Manual checks report every outcome in an alert; scheduled ones only
@@ -97,9 +158,11 @@ final class UpdateCoordinator {
         if manual {
             environment.setUpdateMessage("正在检查更新…")
         }
-        return checker.check(manual: manual) { [weak self] result in
+        let started = checker.check(manual: manual) { [weak self] result in
             self?.finish(result, manual: manual)
         }
+        refreshDeadline()
+        return started
     }
 
     private func finish(
@@ -107,7 +170,14 @@ final class UpdateCoordinator {
         manual: Bool
     ) {
         guard let environment else { return }
-        checker.deferNextCheck(now: environment.updateClock, delay: UpdateChecker.duePeriod)
+        isFinishingCheck = true
+        defer {
+            isFinishingCheck = false
+            refreshDeadline()
+        }
+        let now = environment.updateClock
+        let stamp = unixClock()
+        checker.deferNextCheck(now: now, delay: UpdateChecker.duePeriod)
         switch result {
         case let .failure(error):
             let text = errorMessage(error)
@@ -117,7 +187,7 @@ final class UpdateCoordinator {
                 _ = environment.updateAlert(title: "检查更新失败", detail: text, buttons: ["好"])
             }
         case let .success(outcome):
-            environment.saveLastUpdateCheck(UInt64(Date().timeIntervalSince1970))
+            environment.saveLastUpdateCheck(stamp)
             environment.refreshUpdatePresentation()
             switch outcome {
             case let .upToDate(version):
@@ -136,6 +206,49 @@ final class UpdateCoordinator {
                 }
             }
         }
+        if let settings = currentSettings() {
+            checker.refreshSchedule(
+                now: now,
+                settings: settings,
+                unixNow: stamp,
+                isDemo: environment.updateIsDemo
+            )
+        }
+    }
+
+    private func currentSettings() -> Settings? {
+        guard let environment, var settings = lastSettings else { return nil }
+        settings.lastUpdateCheck = environment.updateLastCheck
+        return settings
+    }
+
+    private func rescheduleAfterClockChange() {
+        guard let environment else {
+            refreshDeadline()
+            return
+        }
+        if let settings = currentSettings() {
+            checker.refreshSchedule(
+                now: environment.updateClock,
+                settings: settings,
+                unixNow: unixClock(),
+                isDemo: environment.updateIsDemo
+            )
+        }
+        refreshDeadline()
+    }
+
+    private func refreshDeadline() {
+        if isFinishingCheck { return }
+        let value: TimeInterval?
+        if let environment, environment.updateIsClosing || environment.updateIsDemo {
+            value = nil
+        } else {
+            value = checker.nextCheckDeadline
+        }
+        guard value != nextCheckDeadline else { return }
+        nextCheckDeadline = value
+        onScheduleChange?()
     }
 
     private func offerUpdate(version: String, url: String) {

@@ -35,48 +35,119 @@ private let xiaomiInputReportCallback: IOHIDReportCallback = { context, result, 
     monitor.handleInputReport(source: .manager, reportID: reportID, report: report, length: Int(reportLength))
 }
 
-private let xiaomiDeviceInputReportCallback: IOHIDReportCallback = { context, result, _, _, reportID, report, reportLength in
+private let xiaomiDeviceInputReportCallback: IOHIDReportCallback = { context, result, sender, _, reportID, report, reportLength in
     guard result == kIOReturnSuccess, let context else { return }
     let registration = Unmanaged<XiaomiDeviceRegistration>.fromOpaque(context).takeUnretainedValue()
-    registration.monitor?.handleInputReport(source: .device, reportID: reportID, report: report, length: Int(reportLength))
+    // A callback entry belongs to the device object it was registered on and
+    // can still fire after close. Deliver only while this registration is
+    // bound to that exact device, so an entry left on a removed or replaced
+    // device cannot inject reports into the current connection.
+    guard let monitor = registration.monitor, registration.boundDevice == sender else { return }
+    monitor.handleInputReport(source: .device, reportID: reportID, report: report, length: Int(reportLength))
+}
+
+/// Device-level IOKit calls. The live values call IOKit directly; tests
+/// substitute a fake device that can deliver a report after unregistration.
+/// Devices travel as opaque handles so a fake never fabricates an IOHIDDevice.
+struct XiaomiHIDDeviceHooks {
+    var open: (UnsafeMutableRawPointer, Bool) -> IOReturn = { handle, seize in
+        IOHIDDeviceOpen(
+            Unmanaged<IOHIDDevice>.fromOpaque(handle).takeUnretainedValue(),
+            IOOptionBits(seize ? kIOHIDOptionsTypeSeizeDevice : kIOHIDOptionsTypeNone)
+        )
+    }
+    var close: (UnsafeMutableRawPointer) -> Void = { handle in
+        IOHIDDeviceClose(Unmanaged<IOHIDDevice>.fromOpaque(handle).takeUnretainedValue(), IOOptionBits(kIOHIDOptionsTypeNone))
+    }
+    var stringProperty: (UnsafeMutableRawPointer, CFString) -> String? = { handle, key in
+        IOHIDDeviceGetProperty(Unmanaged<IOHIDDevice>.fromOpaque(handle).takeUnretainedValue(), key) as? String
+    }
+    var maxInputReportSize: (UnsafeMutableRawPointer) -> Int = { handle in
+        let device = Unmanaged<IOHIDDevice>.fromOpaque(handle).takeUnretainedValue()
+        return (IOHIDDeviceGetProperty(device, kIOHIDMaxInputReportSizeKey as CFString) as? NSNumber)?.intValue ?? 4096
+    }
+    var registerReport: (UnsafeMutableRawPointer, UnsafeMutablePointer<UInt8>, Int, IOHIDReportCallback?, UnsafeMutableRawPointer?) -> Void = { handle, buffer, length, callback, context in
+        IOHIDDeviceRegisterInputReportCallback(Unmanaged<IOHIDDevice>.fromOpaque(handle).takeUnretainedValue(), buffer, length, callback, context)
+    }
+    var schedule: (UnsafeMutableRawPointer, CFRunLoop) -> Void = { handle, loop in
+        IOHIDDeviceScheduleWithRunLoop(Unmanaged<IOHIDDevice>.fromOpaque(handle).takeUnretainedValue(), loop, CFRunLoopMode.commonModes.rawValue)
+    }
+    var unschedule: (UnsafeMutableRawPointer, CFRunLoop) -> Void = { handle, loop in
+        IOHIDDeviceUnscheduleFromRunLoop(Unmanaged<IOHIDDevice>.fromOpaque(handle).takeUnretainedValue(), loop, CFRunLoopMode.commonModes.rawValue)
+    }
+    static let live = XiaomiHIDDeviceHooks()
 }
 
 /// Keeps the device-level report buffer alive for as long as the device is
 /// scheduled. macOS 27 can stop delivering IOHIDManager reports after the
 /// native UserKeyMapping table is written; the device callback is the reliable
 /// path there. Both callbacks are registered and deduplicated.
-private final class XiaomiDeviceRegistration {
+final class XiaomiDeviceRegistration {
     weak var monitor: XiaomiHIDMonitor?
-    private let buffer: UnsafeMutablePointer<UInt8>
-    private let length: Int
+    private var buffer: UnsafeMutablePointer<UInt8>?
+    private var length = 0
+    /// Buffers replaced by a larger device stay alive while an older device
+    /// entry registered with them can still fire. Sizes only grow, so this is
+    /// bounded by the number of distinct size increases.
+    private var retiredBuffers: [UnsafeMutablePointer<UInt8>] = []
     private let loop: CFRunLoop
+    private let hooks: XiaomiHIDDeviceHooks
+    /// Device handle the callback currently delivers for; nil while closed.
+    private(set) var boundDevice: UnsafeMutableRawPointer?
+    /// Device objects whose callback set already holds this registration's
+    /// entry. IOKit keeps that entry after close (the stale entry behind the
+    /// 1.0.1 crash), so reopening the same handle only reschedules it; a
+    /// second entry would deliver every report twice. Entries die with their
+    /// device object, so the set is pruned on removal and teardown.
+    private var registeredHandles: Set<UnsafeMutableRawPointer> = []
+    var registeredHandleCount: Int { registeredHandles.count }
 
-    init(monitor: XiaomiHIDMonitor, device: IOHIDDevice, loop: CFRunLoop) {
+    init(monitor: XiaomiHIDMonitor, loop: CFRunLoop, hooks: XiaomiHIDDeviceHooks = .live) {
         self.monitor = monitor
         self.loop = loop
-        let maxLength = (IOHIDDeviceGetProperty(device, kIOHIDMaxInputReportSizeKey as CFString) as? NSNumber)?.intValue ?? 4096
-        self.length = max(64, maxLength)
-        self.buffer = .allocate(capacity: length)
+        self.hooks = hooks
     }
 
-    func register(on device: IOHIDDevice) {
-        IOHIDDeviceRegisterInputReportCallback(
-            device,
-            buffer,
-            length,
-            xiaomiDeviceInputReportCallback,
-            Unmanaged.passUnretained(self).toOpaque()
-        )
-        IOHIDDeviceScheduleWithRunLoop(device, loop, CFRunLoopMode.commonModes.rawValue)
+    /// Arms the single callback context for `device`. The buffer and context
+    /// are allocated once with the registration and stay valid until the
+    /// monitor tears down; nothing is freed on close.
+    func bind(to device: UnsafeMutableRawPointer, monitor: XiaomiHIDMonitor) {
+        self.monitor = monitor
+        boundDevice = device
+        if registeredHandles.insert(device).inserted {
+            let required = max(64, hooks.maxInputReportSize(device))
+            if required > length {
+                if let buffer { retiredBuffers.append(buffer) }
+                buffer = .allocate(capacity: required)
+                length = required
+            }
+            hooks.registerReport(device, buffer!, length, xiaomiDeviceInputReportCallback, Unmanaged.passUnretained(self).toOpaque())
+        }
+        hooks.schedule(device, loop)
     }
 
-    func unregister(from device: IOHIDDevice) {
+    /// Disarms delivery without releasing the context or buffer, so a late
+    /// callback from an already-scheduled device is a safe no-op.
+    func unbind(from device: UnsafeMutableRawPointer) {
         monitor = nil
-        IOHIDDeviceRegisterInputReportCallback(device, buffer, length, nil, Unmanaged.passUnretained(self).toOpaque())
-        IOHIDDeviceUnscheduleFromRunLoop(device, loop, CFRunLoopMode.commonModes.rawValue)
+        boundDevice = nil
+        hooks.unschedule(device, loop)
     }
 
-    deinit { buffer.deallocate() }
+    /// The device object is gone; a future object reusing its handle needs a
+    /// fresh callback entry.
+    func forget(_ device: UnsafeMutableRawPointer) {
+        registeredHandles.remove(device)
+    }
+
+    func forgetAll() {
+        registeredHandles.removeAll()
+    }
+
+    deinit {
+        buffer?.deallocate()
+        retiredBuffers.forEach { $0.deallocate() }
+    }
 }
 
 protocol XiaomiMonitoring: AnyObject {
@@ -117,15 +188,22 @@ final class XiaomiHIDMonitor: XiaomiMonitoring {
     private(set) var seizeEnabled: Bool
 
     private var manager: IOHIDManager?
-    private var device: IOHIDDevice?
+    private var device: UnsafeMutableRawPointer?
+    /// One registration (context + report buffer) reused for every open of
+    /// this monitor. IOKit can keep calling a device's callback entry after
+    /// close, so the context and buffer must outlive the device; reusing a
+    /// single registration keeps that bounded for the monitor's lifetime.
     private var deviceRegistration: XiaomiDeviceRegistration?
-    private var running = false
+    /// Internal so tests can drive the device path without an IOHIDManager.
+    var running = false
     private var activeUsages: Set<UInt16> = []
     private var state: XiaomiHIDConnectionState = .stopped
     private var reports = XiaomiReportFilter()
     private var receivedReport = false
+    private let hooks: XiaomiHIDDeviceHooks
 
-    init() {
+    init(hooks: XiaomiHIDDeviceHooks = .live) {
+        self.hooks = hooks
         seizeEnabled = false
     }
 
@@ -213,30 +291,37 @@ final class XiaomiHIDMonitor: XiaomiMonitoring {
 
     fileprivate func matches(_ sender: UnsafeMutableRawPointer?) -> Bool {
         guard let device, let sender else { return false }
-        if sender == Unmanaged.passUnretained(device).toOpaque() { return true }
+        if sender == device { return true }
         guard let manager else { return false }
         return sender == Unmanaged.passUnretained(manager).toOpaque()
     }
 
     fileprivate func handleDeviceMatched(_ device: IOHIDDevice) {
+        handleDeviceMatched(handle: Unmanaged.passUnretained(device).toOpaque())
+    }
+
+    func handleDeviceMatched(handle: UnsafeMutableRawPointer) {
         guard running else { return }
         // IOHIDManagerCopyDevices and the manager matching callback can both
         // report the same device during startup. Re-opening it would tear down
         // a registration that is already delivering reports.
-        if let current = self.device, CFEqual(current, device) { return }
+        if let current = self.device, current == handle { return }
         if self.device != nil {
             closeDevice()
             updateState(.waiting)
         }
-        openDevice(device)
+        openDevice(handle)
     }
 
-    private func openDevice(_ device: IOHIDDevice) {
-        var result = IOHIDDeviceOpen(device, IOOptionBits(seizeEnabled ? kIOHIDOptionsTypeSeizeDevice : kIOHIDOptionsTypeNone))
+    func openDevice(_ device: UnsafeMutableRawPointer) {
+        // Reopening the device that is already bound must not open it twice or
+        // register a second callback entry.
+        if self.device == device, deviceRegistration?.boundDevice == device { return }
+        var result = hooks.open(device, seizeEnabled)
         if result != kIOReturnSuccess && seizeEnabled {
             logStandardError("XIAOMI HID seize failed: \(result); retrying without seize")
             seizeEnabled = false
-            result = IOHIDDeviceOpen(device, IOOptionBits(kIOHIDOptionsTypeNone))
+            result = hooks.open(device, false)
         }
         guard result == kIOReturnSuccess else {
             logStandardError("XIAOMI HID device open failed: \(result)")
@@ -246,18 +331,32 @@ final class XiaomiHIDMonitor: XiaomiMonitoring {
         logStandardError("XIAOMI HID device opened seize=\(seizeEnabled) result=\(result)")
         self.device = device
         receivedReport = false
-        let registration = XiaomiDeviceRegistration(monitor: self, device: device, loop: CFRunLoopGetMain())
-        self.deviceRegistration = registration
+        let registration: XiaomiDeviceRegistration
+        if let existing = deviceRegistration {
+            registration = existing
+        } else {
+            registration = XiaomiDeviceRegistration(monitor: self, loop: CFRunLoopGetMain(), hooks: hooks)
+            deviceRegistration = registration
+        }
         // Register the device-level path before the coordinator writes the
         // UserKeyMapping table, because that write can silence manager reports
         // on macOS 27.
-        registration.register(on: device)
-        let name = (IOHIDDeviceGetProperty(device, kIOHIDProductKey as CFString) as? String) ?? "小米遥控器"
+        registration.bind(to: device, monitor: self)
+        let name = hooks.stringProperty(device, kIOHIDProductKey as CFString) ?? "小米遥控器"
         if !isConnected { updateState(.connected(name: name)) }
     }
 
     fileprivate func handleDeviceRemoved(_ device: IOHIDDevice) {
-        guard let current = self.device, CFEqual(current, device) else { return }
+        handleDeviceRemoved(handle: Unmanaged.passUnretained(device).toOpaque())
+    }
+
+    func handleDeviceRemoved(handle: UnsafeMutableRawPointer) {
+        // The device object is gone, so its callback entry is gone too; a
+        // future device reusing the same handle needs a fresh entry. Forget it
+        // even when a newer device was matched before this removal arrived, or
+        // the stale handle would stay in the set forever.
+        deviceRegistration?.forget(handle)
+        guard let current = self.device, current == handle else { return }
         closeDevice()
         if running {
             updateState(.waiting)
@@ -310,17 +409,17 @@ final class XiaomiHIDMonitor: XiaomiMonitoring {
         }
     }
 
-    private func closeDevice() {
+    func closeDevice() {
         activeUsages.removeAll()
         reports = XiaomiReportFilter()
         guard let device else { return }
-        deviceRegistration?.unregister(from: device)
-        deviceRegistration = nil
-        IOHIDDeviceClose(device, IOOptionBits(kIOHIDOptionsTypeNone))
+        deviceRegistration?.unbind(from: device)
+        hooks.close(device)
         self.device = nil
     }
 
     private func teardown() {
+        deviceRegistration?.forgetAll()
         if let manager {
             IOHIDManagerUnscheduleFromRunLoop(manager, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
             IOHIDManagerClose(manager, IOOptionBits(kIOHIDOptionsTypeNone))

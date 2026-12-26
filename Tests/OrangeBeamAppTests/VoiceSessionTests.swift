@@ -143,6 +143,26 @@ func runVoiceSessionTests() {
         checkEqual(rig.source, "manual")
     }
 
+    runTest("voice audio monitors device changes and reconfigures after driver install") {
+        let rig = VoiceRig()
+        rig.devices = []
+        let voice = rig.voice
+        voice.start()
+        checkEqual(rig.output.configures, 0)
+        check(rig.output.monitor != nil, "enabled voice must listen for audio device changes")
+        rig.devices = [AudioOutputDevice(id: 1, uid: "OrangeBeam2ch_UID", name: "OrangeBeam 2ch")]
+        rig.output.monitor?()
+        checkEqual(rig.output.configures, 1)
+        check(rig.output.isReady)
+        check(voice.statusText.contains("音频已就绪"))
+        rig.devices = []
+        rig.output.monitor?()
+        checkEqual(rig.output.configures, 1)
+        check(!rig.output.isReady)
+        voice.setFeatureEnabled(false)
+        check(rig.output.monitor == nil, "disabling voice must remove the audio subscription")
+    }
+
     runTest("BLE loss, HID loss and disabling release exactly once") {
         for action in 0..<4 {
             let rig = VoiceRig()
@@ -185,6 +205,7 @@ private final class VoiceRig: VoiceSessionBridge, VoiceSessionKeys {
     var state = XiaomiBLEState.ready(name: "mock")
     var isReady = true
     var time: TimeInterval = 0
+    var devices = [AudioOutputDevice(id: 1, uid: "OrangeBeam2ch_UID", name: "OrangeBeam 2ch")]
     var keys: [Bool] = []
     var source = "previous"
     var restored: [String] = []
@@ -198,7 +219,7 @@ private final class VoiceRig: VoiceSessionBridge, VoiceSessionKeys {
                                           targetInputSourceID: "target")
         let environment = VoiceSessionEnvironment(
             now: { self.time },
-            devices: { [AudioOutputDevice(id: 1, uid: "OrangeBeam2ch_UID", name: "OrangeBeam 2ch")] },
+            devices: { self.devices },
             permitted: { true }, current: { self.source },
             select: { self.source = $0; return true },
             restore: { self.source = $0; self.restored.append($0); return true }
@@ -238,10 +259,14 @@ private final class MockVoiceAudio: VoiceSessionAudio {
     var pcm: [Int16] = []
     var tails: [() -> Void] = []
     var beginResult = true
+    var monitor: (() -> Void)?
+    var releases = 0
     func configure(deviceID: UInt32) throws { configures += 1; isReady = true }
     @discardableResult func beginSession() -> Bool { pcm = []; return beginResult }
     func enqueue(samples: [Int16]) { pcm += samples }
     func endSession(completion: @escaping () -> Void) { tails.append(completion) }
     func playTestTone(duration: Double) { tones += 1 }
-    func stop() { isReady = false }
+    func startMonitoring(_ onChange: @escaping () -> Void) { monitor = onChange }
+    func releaseDevice() { isReady = false; releases += 1 }
+    func stop() { isReady = false; monitor = nil }
 }

@@ -143,6 +143,13 @@ public struct Presentation {
         return false
     }
 
+    /// Next future time when a preview or switch flash ends, so the
+    /// maintenance scheduler can wake exactly then. Expired deadlines are
+    /// omitted to avoid a zero-delay wakeup loop.
+    public func nextVisibilityDeadline(after now: Double) -> Double? {
+        [previewUntil, flashUntil].compactMap { $0 }.filter { $0 > now }.min()
+    }
+
     private func previewing(_ now: Double) -> Bool {
         guard let deadline = previewUntil else { return false }
         return now < deadline

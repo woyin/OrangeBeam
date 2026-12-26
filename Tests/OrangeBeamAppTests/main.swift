@@ -7,6 +7,7 @@ runTest("render fixtures, tabs, countdown and coordinator QA") {
 }
 try? FileManager.default.removeItem(at: renderDirectory)
 runArchitectureTests()
+runUpdateScheduleTests()
 runKeyboardInjectorTests()
 runVirtualAudioOutputTests()
 runAudioDriverInstallerTests()

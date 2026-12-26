@@ -66,10 +66,20 @@ final class VoiceInputCoordinator: NSObject, XiaomiBluetoothBridgeDelegate {
     func start() {
         guard featureEnabled else { return }
         stopped = false
-        if settings.enabled { bridge.start() }
+        if settings.enabled {
+            bridge.start()
+            startAudioMonitoring()
+        }
         refreshAudioDevices()
         refreshInputSources()
         notifyStatus()
+    }
+
+    private func startAudioMonitoring() {
+        audio.startMonitoring { [weak self] in
+            guard let self, self.enabled else { return }
+            self.refreshAudioDevices()
+        }
     }
 
     func stop() {
@@ -92,8 +102,11 @@ final class VoiceInputCoordinator: NSObject, XiaomiBluetoothBridgeDelegate {
         settings = updated
         audio.levelPercent = updated.outputLevelPercent
         if enabled {
-            if !old.enabled { bridge.start() }
-            if !old.enabled || old.driverMode != updated.driverMode || old.deviceUID != updated.deviceUID || audioDevices.isEmpty || !audio.isReady {
+            if !old.enabled {
+                bridge.start()
+                startAudioMonitoring()
+            }
+            if !old.enabled || old.driverMode != updated.driverMode || old.deviceUID != updated.deviceUID || audioDevices.isEmpty || !audio.isConfigured {
                 refreshAudioDevices()
             }
         } else if old.enabled && !updated.enabled {
@@ -113,7 +126,7 @@ final class VoiceInputCoordinator: NSObject, XiaomiBluetoothBridgeDelegate {
         completeSession()
         defer { if !session.isRecording { discardPending() } }
         guard bridge.isReady else { return updateStatus("蓝牙未就绪") }
-        guard audio.isReady || configureAudio() else { return updateStatus("虚拟音频设备未就绪") }
+        guard audio.isConfigured || configureAudio() else { return updateStatus("虚拟音频设备未就绪") }
         let plan = settings.triggerPlan
         guard let key = settings.resolvedVoiceKey else { return updateStatus("请先录制语音触发快捷键") }
         if (settings.voiceKeyMode.requiresAccessibility || plan.requiresFunctionTap) && !environment.permitted() {
@@ -167,7 +180,7 @@ final class VoiceInputCoordinator: NSObject, XiaomiBluetoothBridgeDelegate {
         if audioDevices.isEmpty {
             audioDevices = environment.devices()
         }
-        if !audio.isReady && !configureAudio() {
+        if !audio.isConfigured && !configureAudio() {
             notifyStatus()
             return
         }
@@ -189,7 +202,7 @@ final class VoiceInputCoordinator: NSObject, XiaomiBluetoothBridgeDelegate {
         }
         let bluetoothPart = "蓝牙：\(bridge.state.displayName)"
         let driverPart = "驱动：\(settings.driverMode.shortName)"
-        let audioPart = audio.isReady ? "音频已就绪" : "音频未就绪"
+        let audioPart = audio.isConfigured ? "音频已就绪" : "音频未就绪"
         let keyPart = "语音键：\(settings.voiceKeyDisplayName)"
         var text = "\(bluetoothPart) · \(driverPart) · \(audioPart) · \(keyPart)"
         if let error = lastErrorText, !error.isEmpty {
@@ -287,7 +300,8 @@ final class VoiceInputCoordinator: NSObject, XiaomiBluetoothBridgeDelegate {
             deviceUID: settings.deviceUID
         )
         guard let target = device else {
-            audio.stop()
+            // Keep device monitoring alive so a driver install or reconnect is noticed.
+            audio.releaseDevice()
             switch settings.driverMode {
             case .existing:
                 lastErrorText = "未找到现有虚拟音频设备（BlackHole 2ch / MiRemoteV 2ch）"

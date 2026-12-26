@@ -72,6 +72,16 @@ final class RemoteSessionCoordinator {
     private var retryAt: Date = .distantPast
     private var unrestored: Unrestored
 
+    /// Wall-clock deadline of the next automatic reconnect attempt, or nil
+    /// while connected, stopping, disabled, manually disconnected, in demo
+    /// mode or while cleanup is still pending. The app scheduler can wait for
+    /// exactly this deadline instead of probing at a fixed 0.25 s interval.
+    private(set) var nextReconnectAt: Date?
+
+    /// Called on the main thread whenever `nextReconnectAt` changes. Optional:
+    /// callers that keep polling `maybeReconnect()` need not set it.
+    var reconnectDeadlineChanged: ((Date?) -> Void)?
+
     private(set) var status: RemoteStatus = .connecting
     private(set) var battery: (level: UInt8, status: UInt8)?
     private(set) var pointerSpeedAvailable: Bool?
@@ -121,6 +131,8 @@ final class RemoteSessionCoordinator {
                 }
             }
             session = worker
+            retryAt = .distantPast
+            refreshNextReconnect()
             setStatus(.connecting)
         } catch let error {
             scheduleReconnect(3.0)
@@ -155,6 +167,7 @@ final class RemoteSessionCoordinator {
         if enabled {
             retryAt = .distantPast
             if !isStopping { start() }
+            refreshNextReconnect()
             environment?.remoteRefreshMenu()
             environment?.remoteRefreshPanel()
         } else {
@@ -166,6 +179,7 @@ final class RemoteSessionCoordinator {
                 environment?.remoteDidBeginDisconnect()
                 setStatus(.waiting)
             }
+            refreshNextReconnect()
         }
     }
 
@@ -179,6 +193,7 @@ final class RemoteSessionCoordinator {
         } else {
             autoReconnect = true
             start()
+            refreshNextReconnect()
         }
     }
 
@@ -187,6 +202,7 @@ final class RemoteSessionCoordinator {
         isStopping = true
         epoch &+= 1
         session = nil
+        refreshNextReconnect()
         environment.remoteDidBeginDisconnect()
         setStatus(.waiting)
         if isEnabled {
@@ -199,6 +215,7 @@ final class RemoteSessionCoordinator {
                 guard let self, let environment = self.environment else { return }
                 if outcome.timedOut {
                     self.cleanupTimedOut = true
+                    self.refreshNextReconnect()
                     environment.remoteSetMessage("Spotlight 清理超时，暂缓重连。按键恢复记录已保留。")
                     if environment.remoteIsClosing {
                         environment.remoteReplyToTermination()
@@ -227,6 +244,24 @@ final class RemoteSessionCoordinator {
 
     private func scheduleReconnect(_ delay: Double) {
         retryAt = dependencies.now().addingTimeInterval(delay)
+        refreshNextReconnect()
+    }
+
+    /// Recomputes the public reconnect deadline and notifies only on change.
+    /// Reconnect timing itself is unchanged: `maybeReconnect` still gates on
+    /// `retryAt`.
+    private func refreshNextReconnect() {
+        let deadline: Date?
+        if isEnabled, autoReconnect, session == nil, !isStopping, !cleanupTimedOut,
+           environment?.remoteIsClosing != true, environment?.remoteIsDemo != true,
+           retryAt > .distantPast {
+            deadline = retryAt
+        } else {
+            deadline = nil
+        }
+        guard nextReconnectAt != deadline else { return }
+        nextReconnectAt = deadline
+        reconnectDeadlineChanged?(deadline)
     }
 
     private func finishDisconnect(_ outcome: RemoteOutcome) {
@@ -246,7 +281,7 @@ final class RemoteSessionCoordinator {
             environment.remoteReplyToTermination()
             return
         }
-        if autoReconnect { scheduleReconnect(2.0) }
+        if autoReconnect { scheduleReconnect(2.0) } else { refreshNextReconnect() }
         setStatus(autoReconnect ? .reconnecting : .waiting)
     }
 

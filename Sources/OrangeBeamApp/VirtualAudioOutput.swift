@@ -166,7 +166,8 @@ final class VirtualAudioOutput {
     private var defaultOutputListener: AudioObjectPropertyListenerBlock?
     private var restartWorkItem: DispatchWorkItem?
     private var restartAttempts = 0
-    private var outputWatchdog: Timer?
+    private var deviceListListener: AudioObjectPropertyListenerBlock?
+    private var onDevicesChanged: (() -> Void)?
 
     // BLE, route events and all queue mutations run on the main thread.
     private var generation = 0
@@ -176,13 +177,31 @@ final class VirtualAudioOutput {
     private var scheduled = 0
     private var releases: [UUID: () -> Void] = [:]
 
-    init(makePlayback: @escaping () -> VirtualAudioPlayback = { EnginePlayback() }) {
+    private let deviceExists: (AudioOutputDevice) -> Bool
+    private let installSystemListeners: Bool
+
+    init(makePlayback: @escaping () -> VirtualAudioPlayback = { EnginePlayback() },
+         deviceExists: @escaping (AudioOutputDevice) -> Bool = VirtualAudioOutput.devicePresent,
+         installSystemListeners: Bool = true) {
         self.makePlayback = makePlayback
+        self.deviceExists = deviceExists
+        self.installSystemListeners = installSystemListeners
     }
 
+    /// Engine is currently running on the bound device.
     var isReady: Bool {
         guard let playback, let target else { return false }
         return playback.playing && playback.matches(target)
+    }
+
+    /// A device is bound and still present, whether or not the engine is running.
+    var isConfigured: Bool {
+        guard let target, playback != nil else { return false }
+        return deviceExists(target)
+    }
+
+    static func devicePresent(_ device: AudioOutputDevice) -> Bool {
+        stringProperty(device.id, selector: kAudioDevicePropertyDeviceUID) == device.uid
     }
 
     var levelPercent: Int = 100 {
@@ -323,51 +342,70 @@ final class VirtualAudioOutput {
 
     func configure(deviceID: AudioDeviceID) throws {
         guard let device = Self.outputDevices().first(where: { $0.id == deviceID }) else {
-            stop()
+            releaseDevice()
             throw VirtualAudioOutputError.noDevice
         }
         try configure(device: device)
     }
 
     func configure(device: AudioOutputDevice) throws {
-        let output: VirtualAudioPlayback
         let reuse = target?.uid == device.uid && target?.id == device.id
-        if reuse, let playback {
-            if isReady { return }
-            restartWorkItem?.cancel()
-            restartWorkItem = nil
-            resetQueue()
-            playback.stop()
-            output = playback
-        } else {
-            stop()
-            guard Self.isBundledDevice(device) || Self.isExistingVirtualDevice(device) else {
-                throw VirtualAudioOutputError.noDevice
-            }
-            output = makePlayback()
-            playback = output
-            target = device
+        if reuse, playback != nil, deviceExists(device) {
+            // Already bound to a present device; keep the engine idle until a
+            // session or test tone needs it.
+            return
         }
+        releaseDevice()
+        guard Self.isBundledDevice(device) || Self.isExistingVirtualDevice(device) else {
+            throw VirtualAudioOutputError.noDevice
+        }
+        let output = makePlayback()
+        playback = output
+        target = device
         do {
             try output.bind(device)
             guard resumeIfBound() else { throw VirtualAudioOutputError.noDevice }
             restartAttempts = 0
         } catch {
-            stop()
+            releaseDevice()
             throw error
         }
-        if reuse { return }
-        guard let backend = output as? EnginePlayback else { return }
-        configurationObserver = NotificationCenter.default.addObserver(
-            forName: .AVAudioEngineConfigurationChange, object: backend.engine, queue: .main
-        ) { [weak self] _ in self?.checkOutputHealth() }
-        installDefaultOutputListener()
-        let timer = Timer(timeInterval: 2, repeats: true) { [weak self] _ in
-            self?.restartAttempts = 0
-            self?.checkOutputHealth()
+        // The route is verified; do not keep AVAudioEngine running while idle.
+        deactivateIfIdle()
+    }
+
+    private var hasActiveWork: Bool {
+        accepting || scheduled > 0 || !pending.isEmpty || restartWorkItem != nil || !releases.isEmpty
+    }
+
+    @discardableResult
+    private func activate() -> Bool {
+        guard let playback, let target else { return false }
+        installObserversIfNeeded()
+        if isReady { return true }
+        playback.play()
+        if resumeIfBound() {
+            restartAttempts = 0
+            return true
         }
-        RunLoop.main.add(timer, forMode: .common)
-        outputWatchdog = timer
+        do {
+            try playback.bind(target)
+        } catch {
+            logStandardError("AUDIO voice output activate failed: \(error)")
+        }
+        if resumeIfBound() {
+            restartAttempts = 0
+            return true
+        }
+        recover()
+        return isReady
+    }
+
+    private func deactivateIfIdle() {
+        guard !hasActiveWork else { return }
+        guard playback != nil else { return }
+        playback?.stop()
+        removeObservers()
     }
 
     private func resumeIfBound() -> Bool {
@@ -379,6 +417,69 @@ final class VirtualAudioOutput {
     private func checkOutputHealth() {
         guard restartWorkItem == nil, playback != nil else { return }
         if !resumeIfBound() { recover() }
+    }
+
+    private func installObserversIfNeeded() {
+        guard let backend = playback as? EnginePlayback else { return }
+        if configurationObserver == nil {
+            configurationObserver = NotificationCenter.default.addObserver(
+                forName: .AVAudioEngineConfigurationChange, object: backend.engine, queue: .main
+            ) { [weak self] _ in self?.checkOutputHealth() }
+        }
+        installDefaultOutputListener()
+    }
+
+    private func removeObservers() {
+        if let configurationObserver {
+            NotificationCenter.default.removeObserver(configurationObserver)
+            self.configurationObserver = nil
+        }
+        removeDefaultOutputListener()
+    }
+
+    func startMonitoring(_ onChange: @escaping () -> Void) {
+        onDevicesChanged = onChange
+        guard installSystemListeners, deviceListListener == nil else { return }
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            self?.handleDeviceListChange()
+        }
+        let status = AudioObjectAddPropertyListenerBlock(
+            AudioObjectID(kAudioObjectSystemObject),
+            &address,
+            DispatchQueue.main,
+            block
+        )
+        if status == noErr {
+            deviceListListener = block
+        }
+    }
+
+    private func removeDeviceListListener() {
+        guard let block = deviceListListener else { return }
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        AudioObjectRemovePropertyListenerBlock(
+            AudioObjectID(kAudioObjectSystemObject),
+            &address,
+            DispatchQueue.main,
+            block
+        )
+        deviceListListener = nil
+    }
+
+    func handleDeviceListChange() {
+        if let target, !deviceExists(target) {
+            releaseDevice()
+        }
+        onDevicesChanged?()
     }
 
     private func recover() {
@@ -406,7 +507,12 @@ final class VirtualAudioOutput {
             while !self.pending.isEmpty && self.isReady {
                 self.schedule(self.pending.removeFirst())
             }
-            if !self.pending.isEmpty { self.recover() }
+            if !self.pending.isEmpty {
+                self.recover()
+            } else {
+                // A recovery triggered by endSession must not leave the engine running.
+                self.deactivateIfIdle()
+            }
         }
         restartWorkItem = item
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(120), execute: item)
@@ -451,10 +557,12 @@ final class VirtualAudioOutput {
 
     @discardableResult
     func beginSession() -> Bool {
-        guard let playback else { return false }
+        guard playback != nil else { return false }
         resetQueue()
-        playback.flush()
+        playback?.flush()
         finishReleases()
+        restartAttempts = 0
+        _ = activate()
         checkOutputHealth()
         accepting = isReady || restartWorkItem != nil
         return accepting
@@ -507,13 +615,18 @@ final class VirtualAudioOutput {
                 if buffer.frameCapacity == Self.blockSize && self.pool.count < Self.queueLimit {
                     self.pool.append(buffer)
                 }
-                if self.scheduled == 0 { self.finishReleases() }
+                if self.scheduled == 0 {
+                    self.finishReleases()
+                    self.deactivateIfIdle()
+                }
             }
         }
     }
 
     func playTestTone(duration: Double = 1.0) {
-        guard duration > 0, duration <= 10, isReady else { return }
+        guard duration > 0, duration <= 10 else { return }
+        if !isReady { _ = activate() }
+        guard isReady else { return }
         let sampleRate = 16000.0
         let frameCount = Int(duration * sampleRate)
         var samples = [Int16]()
@@ -532,7 +645,10 @@ final class VirtualAudioOutput {
         pending.removeAll(keepingCapacity: true)
         guard scheduled > 0, isReady else {
             if scheduled > 0 { recover() }
-            DispatchQueue.main.async(execute: completion)
+            DispatchQueue.main.async { [weak self] in
+                completion()
+                self?.deactivateIfIdle()
+            }
             return
         }
         let id = UUID()
@@ -547,6 +663,7 @@ final class VirtualAudioOutput {
                 self.playback?.flush()
                 self.checkOutputHealth()
             }
+            self.deactivateIfIdle()
         }
     }
 
@@ -556,21 +673,24 @@ final class VirtualAudioOutput {
         for completion in completions { completion() }
     }
 
-    func stop() {
-        outputWatchdog?.invalidate()
-        outputWatchdog = nil
+    /// Releases the bound device and engine while keeping device monitoring
+    /// alive so a reconnected or newly installed driver is still recognised.
+    func releaseDevice() {
+        accepting = false
         restartWorkItem?.cancel()
         restartWorkItem = nil
         restartAttempts = 0
-        if let configurationObserver {
-            NotificationCenter.default.removeObserver(configurationObserver)
-            self.configurationObserver = nil
-        }
-        removeDefaultOutputListener()
+        removeObservers()
         resetQueue()
         target = nil
         playback?.stop()
         playback = nil
         finishReleases()
+    }
+
+    func stop() {
+        releaseDevice()
+        removeDeviceListListener()
+        onDevicesChanged = nil
     }
 }

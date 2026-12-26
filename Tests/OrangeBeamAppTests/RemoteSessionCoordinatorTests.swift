@@ -294,4 +294,144 @@ func runRemoteSessionCoordinatorTests() {
         checkEqual(session.lastSpeed?.0, .custom(75))
         checkEqual(session.lastSpeed?.1, 75)
     }
+
+    runTest("reconnect deadline is exposed and announced without changing retry timing") {
+        let (coordinator, factory, environment, clock) = makeRemoteCoordinator()
+        _ = environment
+        var announcements: [Date?] = []
+        coordinator.reconnectDeadlineChanged = { announcements.append($0) }
+        check(coordinator.nextReconnectAt == nil)
+        coordinator.start()
+        check(coordinator.nextReconnectAt == nil)
+        let first = factory.sessions[0]
+        first.emit(.disconnected)
+        check(coordinator.nextReconnectAt == clock.now.addingTimeInterval(2.0))
+        check(announcements.count == 1 && announcements[0] == clock.now.addingTimeInterval(2.0))
+        clock.now = clock.now.addingTimeInterval(1.9)
+        coordinator.maybeReconnect()
+        checkEqual(factory.sessions.count, 1)
+        clock.now = clock.now.addingTimeInterval(0.1)
+        coordinator.maybeReconnect()
+        checkEqual(factory.sessions.count, 2)
+        check(coordinator.nextReconnectAt == nil)
+        check(announcements.count == 2 && announcements[1] == nil)
+    }
+
+    runTest("missing device exposes the exact three second deadline and clears it on connect") {
+        let (coordinator, factory, environment, clock) = makeRemoteCoordinator()
+        _ = environment
+        factory.error = RemoteWorkerError.deviceNotFound
+        coordinator.start()
+        let deadline = clock.now.addingTimeInterval(3.0)
+        check(coordinator.nextReconnectAt == deadline)
+        var announcements: [Date?] = []
+        coordinator.reconnectDeadlineChanged = { announcements.append($0) }
+        // Re-scheduling the same instant must not announce a change.
+        coordinator.toggleConnection()
+        check(announcements.isEmpty)
+        factory.error = nil
+        clock.now = clock.now.addingTimeInterval(2.9)
+        coordinator.maybeReconnect()
+        check(coordinator.nextReconnectAt == deadline)
+        clock.now = clock.now.addingTimeInterval(0.1)
+        coordinator.maybeReconnect()
+        checkEqual(factory.sessions.count, 1)
+        check(coordinator.nextReconnectAt == nil)
+        check(announcements.count == 1 && announcements[0] == nil)
+    }
+
+    runTest("manual disconnect, disable and pending cleanup clear the reconnect deadline") {
+        let (coordinator, factory, environment, clock) = makeRemoteCoordinator()
+        _ = environment
+        var announcements: [Date?] = []
+        coordinator.reconnectDeadlineChanged = { announcements.append($0) }
+        coordinator.start()
+        coordinator.toggleConnection()
+        check(!coordinator.autoReconnect)
+        check(coordinator.nextReconnectAt == nil)
+        coordinator.toggleConnection()
+        check(coordinator.autoReconnect)
+        factory.sessions[1].emit(.disconnected)
+        check(coordinator.nextReconnectAt == clock.now.addingTimeInterval(2.0))
+        coordinator.setEnabled(false)
+        check(coordinator.nextReconnectAt == nil)
+        check(announcements.last.flatMap { $0 } == nil)
+        coordinator.setEnabled(true)
+        checkEqual(factory.sessions.count, 3)
+        check(coordinator.nextReconnectAt == nil)
+
+        let entry = UnrestoredEntry(cid: TOP_HOLD, reporting: Reporting(flags: 0, mappedTo: TOP_HOLD))
+        let pending = factory.sessions[2]
+        pending.stopOutcome = RemoteOutcome(error: "still pending", unrestored: [entry], timedOut: true)
+        coordinator.stop()
+        check(coordinator.nextReconnectAt == nil)
+        pending.finish(RemoteOutcome(error: nil, unrestored: []))
+        check(coordinator.nextReconnectAt == clock.now.addingTimeInterval(2.0))
+    }
+
+    runTest("HID idle read wakes early and keeps first-report latency") {
+        let queue = HIDReportQueue()
+        let idleStart = Date()
+        let idle = try queue.read(60)
+        check(idle == nil)
+        check(Date().timeIntervalSince(idleStart) >= 0.05)
+
+        // wake() interrupts a long idle wait that has no report.
+        let woken = DispatchSemaphore(value: 0)
+        let wakeStart = Date()
+        var wakeElapsed: TimeInterval = 99
+        let idleReader = Thread {
+            _ = try? queue.read(2000)
+            wakeElapsed = Date().timeIntervalSince(wakeStart)
+            woken.signal()
+        }
+        idleReader.start()
+        Thread.sleep(forTimeInterval: 0.05)
+        queue.wake()
+        check(woken.wait(timeout: .now() + 1) == .success)
+        check(wakeElapsed < 0.5)
+
+        // A wake that lands before the wait starts is not lost.
+        queue.wake()
+        let immediateStart = Date()
+        let immediate = try queue.read(2000)
+        check(immediate == nil)
+        check(Date().timeIntervalSince(immediateStart) < 0.5)
+
+        // A button report still reaches an idle reader immediately.
+        let delivered = DispatchSemaphore(value: 0)
+        var received: [UInt8]?
+        let reportStart = Date()
+        var reportLatency: TimeInterval = 99
+        let reportReader = Thread {
+            received = try? queue.read(2000)
+            reportLatency = Date().timeIntervalSince(reportStart)
+            delivered.signal()
+        }
+        reportReader.start()
+        Thread.sleep(forTimeInterval: 0.05)
+        queue.receive([0x11, 0xff])
+        check(delivered.wait(timeout: .now() + 1) == .success)
+        check(received == [0x11, 0xff])
+        check(reportLatency < 0.5)
+
+        // A queued report is never dropped by a wake.
+        queue.receive([0x11, 0x01])
+        queue.wake()
+        let kept = try queue.read(2000)
+        check(kept == [0x11, 0x01])
+
+        // end() still terminates a blocked read.
+        let ended = DispatchSemaphore(value: 0)
+        var threw = false
+        let endReader = Thread {
+            do { _ = try queue.read(2000) } catch { threw = true }
+            ended.signal()
+        }
+        endReader.start()
+        Thread.sleep(forTimeInterval: 0.05)
+        queue.end("closed")
+        check(ended.wait(timeout: .now() + 1) == .success)
+        check(threw)
+    }
 }
