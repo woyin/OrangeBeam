@@ -34,6 +34,49 @@ for resource_bundle in "$bin_dir"/*.bundle; do
   [ -d "$resource_bundle" ] || continue
   cp -R "$resource_bundle" "$app_dir/Contents/Resources/"
 done
+# Older SwiftPM toolchains can emit flat resource bundles without
+# Contents/Info.plist. Normalize to the standard macOS bundle layout; the app
+# loader still accepts both layouts at runtime.
+for resource_bundle in "$app_dir/Contents/Resources"/*.bundle; do
+  [ -d "$resource_bundle" ] || continue
+  mkdir -p "$resource_bundle/Contents/Resources"
+  for item in "$resource_bundle"/*; do
+    [ -e "$item" ] || continue
+    item_name=$(basename "$item")
+    if [ "$item_name" = "Contents" ]; then
+      continue
+    fi
+    mv "$item" "$resource_bundle/Contents/Resources/"
+  done
+  if [ ! -f "$resource_bundle/Contents/Info.plist" ]; then
+    bundle_name=$(basename "$resource_bundle" .bundle)
+    cat > "$resource_bundle/Contents/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleIdentifier</key>
+	<string>orangebeam.$bundle_name.resources</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>$bundle_name</string>
+	<key>CFBundlePackageType</key>
+	<string>BNDL</string>
+</dict>
+</plist>
+EOF
+  fi
+done
+resource_root="$app_dir/Contents/Resources/OrangeBeam_OrangeBeamAppKit.bundle/Contents/Resources"
+for resource_png in RC001-remote-photo.png RC003-remote-photo.png Spotlight-remote-photo.png; do
+  if [ ! -f "$resource_root/$resource_png" ]; then
+    echo "Missing bundled resource: $resource_png" >&2
+    exit 1
+  fi
+done
 # Localized Finder/Launchpad name: 橙现 on Chinese systems, Orange Beam elsewhere.
 for lproj in en.lproj zh-Hans.lproj; do
   mkdir -p "$app_dir/Contents/Resources/$lproj"

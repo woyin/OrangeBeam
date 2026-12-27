@@ -4,6 +4,8 @@
 
 用 Swift、AppKit 和 IOKit 实现的 macOS 菜单栏工具，面向第一代 Logitech Spotlight 翻页器，并支持小米蓝牙遥控器（2 / 2 Pro）按键映射与语音输入。支持 Apple Silicon，部署目标为 macOS 13 及以上。
 
+**v1.0.4 正式版**：修复 v1.0.3 在打包安装后启动即退出的问题。此前应用通过 SwiftPM 生成的 `Bundle.module` 访问器加载设备图标和资源，GitHub Release 与 Homebrew 打包后的资源包位于 `Contents/Resources`（旧工具链还会生成扁平布局），访问器找不到资源包会直接 `fatalError` 触发 SIGTRAP，用户观感为点击应用无反应。本版改用不依赖 `Bundle.module` 的 `AppResources` 直接从应用包内 `Contents/Resources` 解析图标与资源，兼容标准与旧扁平布局，缺图时安全降级到系统符号而不崩溃；打包脚本规范化资源包布局，CI 增加源码 `Bundle.module` 防回退检查，并对打包产物和实际解压后的发布 zip 校验图标均来自包内、不回退构建目录。其余功能与 v1.0.3 一致（详见下条）。
+
 **v1.0.3 正式版**：内置全开源虚拟音频驱动 `OrangeBeam 2ch`（`OrangeBeamAudio.driver`），小米遥控器语音输入默认由自带驱动直接完成音频转发，**无需安装 BlackHole 等第三方虚拟声卡**（仍保留 BlackHole / MiRemoteV 作为可选兼容项）。本版降低空闲功耗并修复小米遥控器 HID 生命周期：移除空闲时的每秒面板/屏幕巡检与每 10 秒权限刷新，改为事件触发；维护、更新检查与重连按最近截止时间低频唤醒；虚拟音频引擎空闲时停止、按需启动并监听设备变化；修复遥控器重连时新旧设备回调交错导致旧 HID 句柄残留的问题，并补充对应离线测试。旧版蓝牙实测记录保留在 [验证记录](docs/VALIDATION.md)。
 
 ## 快速使用

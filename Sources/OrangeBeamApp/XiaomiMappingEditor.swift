@@ -340,8 +340,7 @@ private enum XiaomiRemotePhotoStore {
             name = "RC001-remote-photo"
         }
         if let cached = cache.object(forKey: name as NSString) { return cached }
-        guard let url = Bundle.module.url(forResource: name, withExtension: "png"),
-              let image = NSImage(contentsOf: url) else { return nil }
+        guard let image = AppResources.image(forResource: name, withExtension: "png") else { return nil }
         cache.setObject(image, forKey: name as NSString)
         return image
     }

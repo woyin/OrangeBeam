@@ -24,6 +24,10 @@ jobs:
       - uses: actions/checkout@v7
       - name: Test
         run: |
+          if grep -rnE 'Bundle\.module' Sources; then
+            echo 'Bundle.module must not be used; use AppResources' >&2
+            exit 1
+          fi
           swift run OrangeBeamCoreTests
           swift run OrangeBeamAppTests
           sh scripts/test-audio-driver.sh
@@ -37,10 +41,17 @@ jobs:
           codesign --verify --deep --strict "$RUNNER_TEMP/dist/Orange Beam.app/Contents/Resources/AudioDriver/OrangeBeamAudio.driver"
           test -x "$RUNNER_TEMP/dist/Orange Beam.app/Contents/Resources/AudioDriver/OrangeBeamAudio.driver/Contents/MacOS/OrangeBeamAudio"
           plutil -lint "$RUNNER_TEMP/dist/Orange Beam.app/Contents/Info.plist"
+          sh scripts/check-packaged-resources.sh "$RUNNER_TEMP/dist/Orange Beam.app" --require-standard
       - name: CLI argument checks
         run: sh scripts/check-cli.sh "$RUNNER_TEMP/dist/Orange Beam.app/Contents/MacOS/orange-beam"
       - name: Zip
-        run: ditto -c -k --keepParent "$RUNNER_TEMP/dist/Orange Beam.app" Orange-Beam-macos-arm64.zip
+        run: ditto -c -k --keepParent --norsrc --noextattr "$RUNNER_TEMP/dist/Orange Beam.app" Orange-Beam-macos-arm64.zip
+      - name: Verify release zip resources
+        run: |
+          rm -rf "$RUNNER_TEMP/unzipped"
+          mkdir -p "$RUNNER_TEMP/unzipped"
+          ditto -x -k Orange-Beam-macos-arm64.zip "$RUNNER_TEMP/unzipped"
+          sh scripts/check-packaged-resources.sh "$RUNNER_TEMP/unzipped/Orange Beam.app" --require-standard
       - uses: actions/upload-artifact@v7
         with:
           name: Orange-Beam-macos-arm64

@@ -6,6 +6,7 @@ runTest("render fixtures, tabs, countdown and coordinator QA") {
     try runRenderQATests(directory: renderDirectory)
 }
 try? FileManager.default.removeItem(at: renderDirectory)
+runResourceLoadingTests()
 runArchitectureTests()
 runUpdateScheduleTests()
 runKeyboardInjectorTests()

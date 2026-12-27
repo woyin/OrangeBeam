@@ -8,6 +8,7 @@ USAGE:
   orange-beam app
   orange-beam demo [spotlight|laser] [SECONDS]
   orange-beam render-fixtures DIRECTORY
+  orange-beam check-resources
   orange-beam list
   orange-beam probe DEVICE [INDEX]
   orange-beam inspect DEVICE [INDEX]
@@ -60,6 +61,7 @@ the mouse/keyboard interface. Spotlight 2 is not supported in this prototype.
 
 enum Command: Equatable {
     case app
+    case checkResources
     case renderQa(directory: String)
     case demo(effect: Effect, seconds: UInt64)
     case help
@@ -90,7 +92,7 @@ enum Command: Equatable {
              let .recoverTop(device, _),
              let .recoverControls(device, _):
             return device
-        case .app, .renderQa, .demo, .help, .list:
+        case .app, .checkResources, .renderQa, .demo, .help, .list:
             return nil
         }
     }
@@ -102,7 +104,7 @@ enum Command: Equatable {
         case .probe, .inspect, .watchTop, .watchControls, .watchPageKeys,
              .vibrate, .testSpeed, .recoverTop, .recoverControls:
             return true
-        case .app, .renderQa, .demo, .help, .list, .capture:
+        case .app, .checkResources, .renderQa, .demo, .help, .list, .capture:
             return false
         }
     }
@@ -142,6 +144,9 @@ func parseArguments(_ args: [String]) throws -> Command {
     case "render-fixtures":
         guard args.count == 2 else { throw invalidArguments() }
         return .renderQa(directory: args[1])
+    case "check-resources":
+        guard args.count == 1 else { throw invalidArguments() }
+        return .checkResources
     case "demo":
         guard args.count <= 3 else { throw invalidArguments() }
         let effectName = args.count >= 2 ? args[1] : "spotlight"
@@ -242,6 +247,14 @@ func execute(_ command: Command) throws {
         return
     case let .renderQa(directory):
         try runRenderFixtures(directory: URL(fileURLWithPath: directory))
+        return
+    case .checkResources:
+        let results = try AppResources.validateRequiredResources()
+        for result in results {
+            print("RESOURCE \(result.name) \(result.url.path)")
+        }
+        let root = Bundle.main.resourceURL?.path ?? "main bundle"
+        print("PASS resources: \(results.count) files inside \(root)")
         return
     default:
         break

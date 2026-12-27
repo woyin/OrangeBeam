@@ -148,6 +148,8 @@ private func qaTabs() throws {
                   headerLabels.contains(expectedXiaomiShort),
                   headerImages.count >= 2,
                   headerImages.allSatisfy({ $0.image != nil }),
+                  AppResources.image(forResource: "Spotlight-remote-photo", withExtension: "png") != nil,
+                  AppResources.image(forResource: "RC001-remote-photo", withExtension: "png") != nil,
                   !header.contains(where: { ($0 as? NSButton)?.title.contains("Spotlight") == true }) else {
                 throw MessageError("Compact device header missing above \(item.label): \(headerLabels)")
             }

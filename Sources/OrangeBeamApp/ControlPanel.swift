@@ -65,26 +65,6 @@ private func panelHeading(_ text: String) -> NSTextField {
     return field
 }
 
-private func spotlightDeviceIcon() -> NSImage? {
-    if let url = Bundle.module.url(forResource: "Spotlight-remote-photo", withExtension: "png"),
-       let image = NSImage(contentsOf: url) {
-        return image
-    }
-    if let icon = NSImage(named: NSImage.applicationIconName), icon.isValid {
-        return icon
-    }
-    return NSImage(systemSymbolName: "light.max", accessibilityDescription: "Spotlight")
-}
-
-private func xiaomiDeviceIcon() -> NSImage? {
-    if let url = Bundle.module.url(forResource: "RC001-remote-photo", withExtension: "png"),
-       let image = NSImage(contentsOf: url) {
-        return image
-    }
-    return NSImage(systemSymbolName: "av.remote", accessibilityDescription: "小米遥控器")
-        ?? NSImage(systemSymbolName: "light.max", accessibilityDescription: "小米遥控器")
-}
-
 private final class DeviceIconView: NSImageView {
     override var intrinsicContentSize: NSSize { NSSize(width: 28.0, height: 28.0) }
 }
@@ -230,12 +210,12 @@ final class ControlPanel: NSObject {
 
     private let spotlightCard = DeviceStatusCard(
         name: "Spotlight",
-        image: spotlightDeviceIcon(),
+        image: AppResources.spotlightDeviceIcon(),
         iconBackground: .clear
     )
     private let xiaomiCard = DeviceStatusCard(
         name: "小米遥控器",
-        image: xiaomiDeviceIcon(),
+        image: AppResources.xiaomiDeviceIcon(),
         iconBackground: .white
     )
     private let effectSegment: NSSegmentedControl
