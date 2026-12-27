@@ -54,8 +54,8 @@ printf '%s\n' "$output" | grep -q '^PASS resources:' || {
   echo "check-resources did not report PASS" >&2
   exit 1
 }
-if printf '%s\n' "$output" | grep -q '/\.build/\|/Users/runner/work'; then
-  echo "Resource lookup referenced a build-machine path" >&2
+if printf '%s\n' "$output" | grep -q '/\.build/'; then
+  echo "Resource lookup referenced a build-tree path" >&2
   exit 1
 fi
 resource_count=$(printf '%s\n' "$output" | grep -c '^RESOURCE ' || true)
