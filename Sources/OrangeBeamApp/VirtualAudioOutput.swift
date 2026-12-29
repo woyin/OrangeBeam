@@ -166,6 +166,7 @@ final class VirtualAudioOutput {
     private var defaultOutputListener: AudioObjectPropertyListenerBlock?
     private var restartWorkItem: DispatchWorkItem?
     private var restartAttempts = 0
+    private var recoveryExhausted = false
     private var deviceListListener: AudioObjectPropertyListenerBlock?
     private var onDevicesChanged: (() -> Void)?
 
@@ -197,7 +198,7 @@ final class VirtualAudioOutput {
     /// A device is bound and still present, whether or not the engine is running.
     var isConfigured: Bool {
         guard let target, playback != nil else { return false }
-        return deviceExists(target)
+        return deviceExists(target) && restartWorkItem == nil && !recoveryExhausted
     }
 
     static func devicePresent(_ device: AudioOutputDevice) -> Bool {
@@ -350,7 +351,8 @@ final class VirtualAudioOutput {
 
     func configure(device: AudioOutputDevice) throws {
         let reuse = target?.uid == device.uid && target?.id == device.id
-        if reuse, playback != nil, deviceExists(device) {
+        if reuse, playback != nil, deviceExists(device),
+           restartWorkItem == nil, !recoveryExhausted {
             // Already bound to a present device; keep the engine idle until a
             // session or test tone needs it.
             return
@@ -386,6 +388,7 @@ final class VirtualAudioOutput {
         playback.play()
         if resumeIfBound() {
             restartAttempts = 0
+            recoveryExhausted = false
             return true
         }
         do {
@@ -395,6 +398,7 @@ final class VirtualAudioOutput {
         }
         if resumeIfBound() {
             restartAttempts = 0
+            recoveryExhausted = false
             return true
         }
         recover()
@@ -483,12 +487,14 @@ final class VirtualAudioOutput {
     }
 
     private func recover() {
-        guard let playback, restartWorkItem == nil else { return }
+        guard let playback, restartWorkItem == nil, !recoveryExhausted else { return }
         // Silence immediately, before the debounce interval. Never replay submitted blocks.
         generation += 1
         scheduled = 0
         playback.stop()
         guard restartAttempts < 5 else {
+            accepting = false
+            recoveryExhausted = true
             pending.removeAll(keepingCapacity: true)
             return
         }
@@ -504,6 +510,7 @@ final class VirtualAudioOutput {
             self.restartWorkItem = nil
             guard self.resumeIfBound() else { self.recover(); return }
             self.restartAttempts = 0
+            self.recoveryExhausted = false
             while !self.pending.isEmpty && self.isReady {
                 self.schedule(self.pending.removeFirst())
             }
@@ -562,9 +569,12 @@ final class VirtualAudioOutput {
         playback?.flush()
         finishReleases()
         restartAttempts = 0
+        recoveryExhausted = false
         _ = activate()
         checkOutputHealth()
-        accepting = isReady || restartWorkItem != nil
+        // Only a verified, running route may accept audio; buffered recovery
+        // must never pretend the session started and then silently drop audio.
+        accepting = isReady
         return accepting
     }
 
@@ -680,6 +690,7 @@ final class VirtualAudioOutput {
         restartWorkItem?.cancel()
         restartWorkItem = nil
         restartAttempts = 0
+        recoveryExhausted = false
         removeObservers()
         resetQueue()
         target = nil

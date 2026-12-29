@@ -60,6 +60,7 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
     private let updates = UpdateCoordinator()
     private var exitAfter: Double?
     private var closing = false
+    private var launchFinished = false
     private var stopSignals: StopSignals?
     private var instanceLock: InstanceLock?
 
@@ -191,12 +192,51 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
         installSignalWakeups()
         installSystemObservers()
         tick()
+        launchFinished = true
+    }
+
+    static func activationQueriesPermissions(panelVisible: Bool) -> Bool {
+        panelVisible
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
+        let panelVisible = panel?.window.isVisible == true
+        MenuDiagnostics.log("appDidBecomeActive panelVisible=\(panelVisible)")
         // The user may have just toggled a privacy switch and switched back.
-        refreshPanel(permissions: true)
-        xiaomi.refreshPermissionState()
+        // A hidden panel (for example while using the status item menu) must
+        // not run synchronous TCC permission queries on the main thread.
+        refreshPanel(permissions: Self.activationQueriesPermissions(panelVisible: panelVisible))
+    }
+
+    /// Reopen events (for example `open` on a running app) are the reliable
+    /// fallback when the status item is unreachable. Reuse showControls only
+    /// after launch, outside demo and termination, and never while the panel is
+    /// already visible, so startup and activation cannot show or refocus twice.
+    /// Always return false because the controller handles the event itself.
+    static func handleReopen(
+        isDemo: Bool,
+        isExiting: Bool,
+        hasFinishedLaunching: Bool,
+        panelVisible: Bool,
+        showControls: () -> Void
+    ) -> Bool {
+        if !isDemo && !isExiting && hasFinishedLaunching && !panelVisible {
+            showControls()
+        }
+        return false
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        let panelVisible = panel?.window.isVisible == true
+        let isExiting = closing || (stopSignals?.received() ?? 0) != 0
+        MenuDiagnostics.log("reopen hasVisibleWindows=\(flag) panelVisible=\(panelVisible)")
+        return Self.handleReopen(
+            isDemo: initialDemo != nil,
+            isExiting: isExiting,
+            hasFinishedLaunching: launchFinished,
+            panelVisible: panelVisible,
+            showControls: { [weak self] in self?.showControls() }
+        )
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -556,8 +596,9 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
             created.setXiaomiModel(xiaomiModel)
             panel = created
         }
-        refreshPanel(permissions: true)
         panel?.show()
+        MenuDiagnostics.log("showControls")
+        refreshPanel(permissions: true)
     }
 
     private func refreshPanel(permissions: Bool) {
@@ -598,8 +639,10 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
         )
         updateVoiceDriverUI()
         if permissions {
+            let started = ProcessInfo.processInfo.systemUptime
             panel.setPermissions((0..<panelPermissions.count).map { permissionGranted(slot: $0) })
             xiaomi.refreshPermissionState()
+            MenuDiagnostics.log(String(format: "permissionRefresh ms=%.1f", (ProcessInfo.processInfo.systemUptime - started) * 1000))
         }
     }
 
@@ -1265,7 +1308,9 @@ extension AppController: XiaomiRemoteCoordinatorDelegate {
     }
 
     func xiaomiCoordinator(_ coordinator: XiaomiRemoteCoordinator, didChangeConnection connected: Bool) {
-        if !connected {
+        if connected {
+            voice.handleHIDConnected()
+        } else {
             voice.handleHIDDisconnect()
         }
         refreshPanel(permissions: false)

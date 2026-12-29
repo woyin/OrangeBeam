@@ -104,13 +104,13 @@ func runVirtualAudioOutputTests() {
         check(!output.isReady)
         route.running = true
         route.uid = "speaker"
-        check(!output.isReady && output.beginSession())
+        check(!output.isReady && !output.beginSession(), "unready route must refuse the session")
         for _ in 0..<1000 { output.enqueue(samples: [-1]) }
         check(route.samples.isEmpty && !route.playing)
-        check(output.beginSession())
-        for _ in 0..<1000 { output.enqueue(samples: [16384]) }
         route.uid = device.uid
         RunLoop.main.run(until: Date().addingTimeInterval(0.25))
+        check(output.beginSession())
+        for _ in 0..<1000 { output.enqueue(samples: [16384]) }
         check(output.isReady)
         checkEqual(route.samples, Array(repeating: 0.5, count: VirtualAudioOutput.queueLimit))
         output.enqueue(samples: [1])
@@ -143,7 +143,7 @@ func runVirtualAudioOutputTests() {
         RunLoop.main.run(until: Date().addingTimeInterval(0.03))
         checkEqual(releases, 2)
         route.uid = "speaker"
-        check(output.beginSession())
+        check(!output.beginSession(), "route drift must refuse the session")
         output.enqueue(samples: [1])
         output.stop()
         let starts = route.starts
@@ -211,7 +211,7 @@ func runVirtualAudioOutputTests() {
         defer { output.stop() }
         do { try output.configure(device: device) } catch { check(false, "configure failed \(error)"); return }
         route.failBind = true
-        check(output.beginSession())
+        check(!output.beginSession(), "failed engine start must not report a session")
         check(!output.isReady)
         output.enqueue(samples: [1, 2, 3])
         RunLoop.main.run(until: Date().addingTimeInterval(2.4))
@@ -219,6 +219,32 @@ func runVirtualAudioOutputTests() {
         check(attempts >= 1 && attempts <= 6, "retries must be bounded, got \(attempts)")
         RunLoop.main.run(until: Date().addingTimeInterval(2.4))
         check(route.failedBinds == attempts, "no periodic retry after the bound is exhausted")
+        check(!output.isConfigured, "exhausted recovery must not stay configured")
+        route.failBind = false
+        do { try output.configure(device: device) } catch { check(false, "reconfigure failed \(error)"); return }
+        check(route.starts > attempts, "configure must rebind after exhausted recovery")
+        check(output.isConfigured && !output.isReady, "idle reconfigure must keep the engine stopped")
+        check(output.beginSession(), "reconfigured audio must start on demand")
+        check(output.isReady)
+    }
+
+    runTest("beginSession only succeeds on a verified running route") {
+        let route = SimulatedPlayback()
+        let output = VirtualAudioOutput(makePlayback: { route }, deviceExists: { _ in true }, installSystemListeners: false)
+        let device = AudioOutputDevice(id: 1, uid: route.uid, name: "OrangeBeam 2ch")
+        defer { output.stop() }
+        do { try output.configure(device: device) } catch { check(false, "configure failed \(error)"); return }
+        route.failBind = true
+        check(!output.beginSession())
+        check(!output.isReady)
+        output.enqueue(samples: [16384])
+        RunLoop.main.run(until: Date().addingTimeInterval(0.9))
+        check(route.samples.isEmpty, "a refused session must never buffer and silently drop audio")
+        route.failBind = false
+        do { try output.configure(device: device) } catch { check(false, "reconfigure failed \(error)"); return }
+        check(output.isConfigured && !output.isReady)
+        check(output.beginSession())
+        check(output.isReady)
     }
 
     runTest("audio device events reconfigure and listeners are removed") {

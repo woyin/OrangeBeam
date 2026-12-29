@@ -14,6 +14,38 @@ func runVoiceSessionTests() {
         checkEqual(rig.statuses.last, "虚拟音频设备未就绪")
     }
 
+    runTest("not-ready bridge requests recovery and never injects voice key") {
+        let rig = VoiceRig()
+        rig.isReady = false
+        rig.state = .scanning
+        let voice = rig.voice
+        voice.delegate = rig
+        voice.handleVoiceKey(pressed: true)
+        check(rig.keys.isEmpty, "not-ready bridge must never inject the voice key")
+        check(rig.pcm.isEmpty)
+        checkEqual(rig.recoveries, 1)
+        checkEqual(rig.statuses.last, "蓝牙未就绪")
+        voice.handleHIDConnected()
+        check(rig.recoveries == 2, "HID online with a not-ready bridge must request recovery")
+        rig.isReady = true
+        rig.state = .ready(name: "mock")
+        voice.handleHIDConnected()
+        check(rig.recoveries == 2, "ready bridge must not request recovery")
+    }
+
+    runTest("configured but unready audio never injects voice key") {
+        let rig = VoiceRig()
+        rig.output.configured = true
+        rig.output.isReady = false
+        rig.output.beginResult = false
+        let voice = rig.voice
+        voice.delegate = rig
+        voice.handleVoiceKey(pressed: true)
+        check(rig.keys.isEmpty)
+        check(rig.output.configures == 0, "configured audio must go straight to beginSession")
+        checkEqual(rig.statuses.last, "虚拟音频设备未就绪")
+    }
+
     runTest("disabled voice preserves explicit offline UID without configuring audio") {
         let uid = "offline-third-party-voice-test"
         let voice = VoiceInputCoordinator(settings: VoiceInputSettings(enabled: false, deviceUID: uid, driverMode: .existing))
@@ -204,6 +236,7 @@ private final class VoiceRig: VoiceSessionBridge, VoiceSessionKeys {
     let output = MockVoiceAudio()
     var state = XiaomiBLEState.ready(name: "mock")
     var isReady = true
+    var recoveries = 0
     var time: TimeInterval = 0
     var devices = [AudioOutputDevice(id: 1, uid: "OrangeBeam2ch_UID", name: "OrangeBeam 2ch")]
     var keys: [Bool] = []
@@ -232,6 +265,7 @@ private final class VoiceRig: VoiceSessionBridge, VoiceSessionKeys {
     func stop() { isReady = false }
     func openMicrophone() {}
     func closeMicrophone() { closed += 1 }
+    func recoverConnection() { recoveries += 1 }
     func performKeyShortcut(_ shortcut: RemoteKeyShortcut) { check(false, "unexpected shortcut") }
     func postVoiceKey(_ key: ResolvedVoiceKey, down: Bool) { keys.append(down) }
     func startBLE(_ id: UInt8) { delegate?.xiaomiBLE(sender, didStartVoice: id) }
@@ -253,6 +287,8 @@ extension VoiceRig: VoiceInputCoordinatorDelegate {
 
 private final class MockVoiceAudio: VoiceSessionAudio {
     var isReady = false
+    var configured = false
+    var isConfigured: Bool { configured || isReady }
     var levelPercent = 100
     var configures = 0
     var tones = 0

@@ -169,3 +169,121 @@ package struct XiaomiBLELink {
         return id
     }
 }
+
+// MARK: - BLE recovery policy, persistence and logging redaction
+
+/// Bounded retry budget for an idle BLE scan. The scan window is short and the
+/// delay between attempts doubles up to maxDelay, then stops until an explicit
+/// trigger resets the budget.
+package struct XiaomiBLEScanPolicy: Equatable {
+    package var baseDelay: TimeInterval
+    package var maxDelay: TimeInterval
+    package var maxScans: Int
+    package var scanWindow: TimeInterval
+
+    package init(baseDelay: TimeInterval, maxDelay: TimeInterval, maxScans: Int, scanWindow: TimeInterval) {
+        self.baseDelay = baseDelay
+        self.maxDelay = maxDelay
+        self.maxScans = maxScans
+        self.scanWindow = scanWindow
+    }
+
+    package static let standard = XiaomiBLEScanPolicy(
+        baseDelay: 5,
+        maxDelay: 120,
+        maxScans: 8,
+        scanWindow: 8
+    )
+}
+
+package struct XiaomiBLEScanBackoff {
+    package let policy: XiaomiBLEScanPolicy
+    package private(set) var scans = 0
+
+    package init(policy: XiaomiBLEScanPolicy = .standard) {
+        self.policy = policy
+    }
+
+    package var isExhausted: Bool { scans >= policy.maxScans }
+    package var remaining: Int { max(0, policy.maxScans - scans) }
+
+    package mutating func reset() {
+        scans = 0
+    }
+
+    /// Reserves one scan attempt. Returns false once the budget is exhausted.
+    package mutating func beginScan() -> Bool {
+        guard scans < policy.maxScans else { return false }
+        scans += 1
+        return true
+    }
+
+    /// Exponential delay after the just-finished scan failed; nil once the
+    /// budget is exhausted and scanning must stay stopped.
+    package mutating func delayAfterFailedScan() -> TimeInterval? {
+        guard scans < policy.maxScans else { return nil }
+        let exponent = max(0, scans - 1)
+        let delay = policy.baseDelay * pow(2, Double(exponent))
+        return min(policy.maxDelay, delay)
+    }
+}
+
+/// Persists the last connected remote identifier in its own file, separate
+/// from settings.conf, with atomic replacement and owner-only permissions.
+package struct XiaomiBLEKnownIDStore {
+    package let fileURL: URL?
+
+    package init(fileURL: URL?) {
+        self.fileURL = fileURL
+    }
+
+    package func load() -> UUID? {
+        guard let fileURL,
+              let attributes = try? FileManager.default.attributesOfItem(atPath: fileURL.path),
+              let size = (attributes[.size] as? NSNumber)?.intValue,
+              size > 0, size <= 128,
+              let raw = try? String(contentsOf: fileURL, encoding: .utf8)
+        else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return UUID(uuidString: trimmed)
+    }
+
+    @discardableResult
+    package func save(_ identifier: UUID) -> Bool {
+        guard let fileURL else { return false }
+        do {
+            let directory = fileURL.deletingLastPathComponent()
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let data = Data((identifier.uuidString + "\n").utf8)
+            try data.write(to: fileURL, options: .atomic)
+            try FileManager.default.setAttributes(
+                [.posixPermissions: 0o600],
+                ofItemAtPath: fileURL.path
+            )
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    package func clear() {
+        guard let fileURL else { return }
+        try? FileManager.default.removeItem(at: fileURL)
+    }
+}
+
+/// Produces redacted values for logs so BLE identifiers and device names never
+/// appear in full.
+package enum XiaomiBLELogRedaction {
+    package static func identifier(_ identifier: UUID?) -> String {
+        guard let identifier else { return "id:none" }
+        return "id:…" + String(identifier.uuidString.suffix(4))
+    }
+
+    package static func deviceName(_ name: String?) -> String {
+        guard let name, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return "name:none"
+        }
+        return "name:redacted"
+    }
+}

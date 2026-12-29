@@ -257,6 +257,20 @@ private func qaCountdown(directory: URL) throws {
     panel.setContentSize(panel.contentMinSize)
     countdown.open(minutes: 5, seconds: 150)
     guard countdown.input.stringValue == "02:30", let surface = panel.contentView else { throw MessageError("Clock duration not restored") }
+    // The presenter window must stay below the menu bar so it never covers the
+    // status item; both the fullscreen toggle and drags clamp to visibleFrame.
+    let screenNow = panel.screen ?? NSScreen.screens.first ?? NSScreen.main!
+    let visibleNow = screenNow.visibleFrame
+    _ = countdown.perform(Selector(("toggleScreenSize")))
+    guard visibleNow.insetBy(dx: -1, dy: -1).contains(panel.frame) else {
+        throw MessageError("Countdown fullscreen covers the menu bar: \(panel.frame) visible=\(visibleNow)")
+    }
+    _ = countdown.perform(Selector(("toggleScreenSize")))
+    panel.setFrame(screenNow.frame, display: true)
+    countdown.windowDidMove(Notification(name: NSWindow.didMoveNotification, object: panel))
+    guard visibleNow.insetBy(dx: -1, dy: -1).contains(panel.frame) else {
+        throw MessageError("Countdown drag covers the menu bar: \(panel.frame) visible=\(visibleNow)")
+    }
     func allViews(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(allViews) }
     if let popup = allViews(surface).compactMap({ $0 as? NSPopUpButton }).first {
         let rect = surface.convert(popup.bounds, from: popup)

@@ -125,7 +125,10 @@ final class VoiceInputCoordinator: NSObject, XiaomiBluetoothBridgeDelegate {
         guard !session.isRecording else { return }
         completeSession()
         defer { if !session.isRecording { discardPending() } }
-        guard bridge.isReady else { return updateStatus("蓝牙未就绪") }
+        guard bridge.isReady else {
+            requestBridgeRecovery()
+            return updateStatus("蓝牙未就绪")
+        }
         guard audio.isConfigured || configureAudio() else { return updateStatus("虚拟音频设备未就绪") }
         let plan = settings.triggerPlan
         guard let key = settings.resolvedVoiceKey else { return updateStatus("请先录制语音触发快捷键") }
@@ -252,6 +255,19 @@ final class VoiceInputCoordinator: NSObject, XiaomiBluetoothBridgeDelegate {
         session.clearPending()
         bridge.closeMicrophone()
         updateWatchdog()
+    }
+
+    /// Called when the remote HID channel comes online. If BLE is not ready,
+    /// ask the bridge to recover instead of waiting for the next key press.
+    func handleHIDConnected() {
+        guard enabled else { return }
+        requestBridgeRecovery()
+        notifyStatus()
+    }
+
+    private func requestBridgeRecovery() {
+        guard enabled, !bridge.isReady else { return }
+        bridge.recoverConnection()
     }
 
     func handleHIDDisconnect() {

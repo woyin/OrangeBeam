@@ -2,9 +2,23 @@ import AppKit
 import Foundation
 import OrangeBeamCore
 
+/// Opt-in, event-driven timestamps for the status-item menu path. Disabled
+/// unless ORANGE_BEAM_MENU_DIAG=1; no monitor, timer or external app data.
+enum MenuDiagnostics {
+    static let enabled = ProcessInfo.processInfo.environment["ORANGE_BEAM_MENU_DIAG"] == "1"
+
+    static func log(_ event: @autoclosure () -> String) {
+        guard enabled else { return }
+        let line = String(format: "MENU DIAG t=%.3f %@\n", ProcessInfo.processInfo.systemUptime, event())
+        if let data = line.data(using: .utf8) {
+            FileHandle.standardError.write(data)
+        }
+    }
+}
+
 /// Owns the menu bar item, its menu items and the timer title. Application
 /// decisions stay in AppController; this type only renders the supplied state.
-final class MenuBarController {
+final class MenuBarController: NSObject, NSMenuDelegate {
     struct Snapshot: Equatable {
         let statusTitle: String
         let xiaomiStatusTitle: String
@@ -28,6 +42,9 @@ final class MenuBarController {
     private let timerItem: NSMenuItem
     private let updateItem: NSMenuItem
     private var timerClock: UInt64?
+    private var isMenuOpen = false
+    private var deferredRefresh: (() -> Void)?
+    private var deferredTimer: (() -> Void)?
 
     init(target: NSObject) {
         let menu = NSMenu()
@@ -94,6 +111,38 @@ final class MenuBarController {
         self.effectItems = effectItems
         self.timerItem = timer
         self.updateItem = update
+        super.init()
+        menu.delegate = self
+    }
+
+    // MARK: NSMenuDelegate
+
+    func menuWillOpen(_ menu: NSMenu) {
+        guard menu === self.menu else { return }
+        isMenuOpen = true
+        MenuDiagnostics.log("menuWillOpen")
+    }
+
+    func menuDidOpen(_ menu: NSMenu) {
+        guard menu === self.menu else { return }
+        MenuDiagnostics.log("menuDidOpen")
+    }
+
+    func menuWillClose(_ menu: NSMenu) {
+        guard menu === self.menu else { return }
+        MenuDiagnostics.log("menuWillClose")
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        guard menu === self.menu else { return }
+        isMenuOpen = false
+        let refresh = deferredRefresh
+        let timer = deferredTimer
+        deferredRefresh = nil
+        deferredTimer = nil
+        refresh?()
+        timer?()
+        MenuDiagnostics.log("menuDidClose flushed=\(refresh != nil || timer != nil)")
     }
 
     var snapshot: Snapshot {
@@ -122,6 +171,21 @@ final class MenuBarController {
         updateVersion: String?,
         spotlightConnected: Bool
     ) {
+        if isMenuOpen {
+            deferredRefresh = { [weak self] in
+                self?.refresh(
+                    status: status,
+                    spotlightColor: spotlightColor,
+                    xiaomiStatus: xiaomiStatus,
+                    xiaomiColor: xiaomiColor,
+                    effect: effect,
+                    updateVersion: updateVersion,
+                    spotlightConnected: spotlightConnected
+                )
+            }
+            MenuDiagnostics.log("deferredRefresh")
+            return
+        }
         Self.applyStatus(statusMenuItem, device: "Spotlight", status: status, color: spotlightColor)
         Self.applyStatus(xiaomiStatusMenuItem, device: "小米遥控器", status: xiaomiStatus, color: xiaomiColor)
         spotlightMenuItem.isHidden = !spotlightConnected
@@ -137,6 +201,13 @@ final class MenuBarController {
     }
 
     func setTimerElapsed(seconds: UInt64?) {
+        if isMenuOpen {
+            deferredTimer = { [weak self] in
+                self?.setTimerElapsed(seconds: seconds)
+            }
+            MenuDiagnostics.log("deferredTimer")
+            return
+        }
         // Titles can change only with the whole second; otherwise skip the work.
         if timerClock == seconds { return }
         timerClock = seconds
@@ -154,6 +225,7 @@ final class MenuBarController {
     }
 
     func retire() {
+        MenuDiagnostics.log("retire")
         NSStatusBar.system.removeStatusItem(statusItem)
     }
 

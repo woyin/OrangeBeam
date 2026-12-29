@@ -1,6 +1,7 @@
 import AppKit
 import CoreBluetooth
 import Foundation
+import OSLog
 import OrangeBeamCore
 
 enum XiaomiBLEState: Equatable {
@@ -53,12 +54,198 @@ extension XiaomiBluetoothBridgeDelegate {
     func xiaomiBLE(_ bridge: XiaomiBluetoothBridge, didStopVoice reason: BluetoothVoiceStopReason) {}
 }
 
+// MARK: - BLE scheduling and recovery
+
+protocol XiaomiBLECancellable: AnyObject {
+    func cancel()
+}
+
+protocol XiaomiBLEScheduling: AnyObject {
+    func schedule(after delay: TimeInterval, _ work: @escaping () -> Void) -> XiaomiBLECancellable
+}
+
+private final class XiaomiBLEDispatchToken: XiaomiBLECancellable {
+    private(set) var cancelled = false
+    func cancel() { cancelled = true }
+}
+
+final class XiaomiBLEDispatchScheduler: XiaomiBLEScheduling {
+    private let queue: DispatchQueue
+
+    init(queue: DispatchQueue = .main) {
+        self.queue = queue
+    }
+
+    func schedule(after delay: TimeInterval, _ work: @escaping () -> Void) -> XiaomiBLECancellable {
+        let token = XiaomiBLEDispatchToken()
+        queue.asyncAfter(deadline: .now() + max(0, delay)) {
+            guard !token.cancelled else { return }
+            work()
+        }
+        return token
+    }
+}
+
+struct XiaomiBLEReconnectCandidate {
+    let identifier: UUID
+    let name: String?
+    let connect: () -> Void
+}
+
+struct XiaomiBLEReconnectActions {
+    var retrievePeripherals: (UUID) -> [XiaomiBLEReconnectCandidate]
+    var retrieveConnectedPeripherals: () -> [XiaomiBLEReconnectCandidate]
+    var startScan: () -> Void
+    var stopScan: () -> Void
+    var setState: (XiaomiBLEState) -> Void
+    var log: (String) -> Void
+}
+
+enum XiaomiBLERecoveryReason: String {
+    case start
+    case explicit
+    case wake
+    case bluetoothRestart
+    case retry
+    case backoff
+
+    var resetsScanBudget: Bool {
+        switch self {
+        case .start, .explicit, .wake, .bluetoothRestart:
+            return true
+        case .retry, .backoff:
+            return false
+        }
+    }
+}
+
+final class XiaomiBLEReconnectCoordinator {
+    let policy: XiaomiBLEScanPolicy
+    private let store: XiaomiBLEKnownIDStore
+    private let scheduler: XiaomiBLEScheduling
+    private let actions: XiaomiBLEReconnectActions
+    private var backoff: XiaomiBLEScanBackoff
+    private var pendingTask: XiaomiBLECancellable?
+    private var scanWindowTask: XiaomiBLECancellable?
+    private(set) var knownID: UUID?
+    private(set) var isActive = false
+
+    var scanAttempts: Int { backoff.scans }
+    var isScanBudgetExhausted: Bool { backoff.isExhausted }
+
+    init(store: XiaomiBLEKnownIDStore,
+         policy: XiaomiBLEScanPolicy = .standard,
+         scheduler: XiaomiBLEScheduling,
+         actions: XiaomiBLEReconnectActions) {
+        self.store = store
+        self.policy = policy
+        self.scheduler = scheduler
+        self.actions = actions
+        self.backoff = XiaomiBLEScanBackoff(policy: policy)
+        self.knownID = store.load()
+        actions.log("known-id \(XiaomiBLELogRedaction.identifier(self.knownID))")
+    }
+
+    func activate() {
+        isActive = true
+        cancelScheduledWork()
+        backoff.reset()
+        actions.log("backoff-reset reason=start scans=0")
+    }
+
+    func deactivate() {
+        isActive = false
+        cancelScheduledWork()
+        actions.stopScan()
+        actions.log("deactivate known=\(XiaomiBLELogRedaction.identifier(knownID))")
+    }
+
+    func cancelScheduledWork() {
+        pendingTask?.cancel()
+        pendingTask = nil
+        scanWindowTask?.cancel()
+        scanWindowTask = nil
+    }
+
+    func remember(_ identifier: UUID) {
+        if knownID == identifier { return }
+        knownID = identifier
+        let saved = store.save(identifier)
+        actions.log("known-id-saved \(XiaomiBLELogRedaction.identifier(identifier)) saved=\(saved)")
+    }
+
+    func discovered(_ identifier: UUID) {
+        cancelScheduledWork()
+        backoff.reset()
+        actions.stopScan()
+        remember(identifier)
+        actions.log("discovered \(XiaomiBLELogRedaction.identifier(identifier)) scans=0")
+    }
+
+    func recover(reason: XiaomiBLERecoveryReason) {
+        guard isActive else { return }
+        cancelScheduledWork()
+        if reason.resetsScanBudget {
+            backoff.reset()
+            actions.log("backoff-reset reason=\(reason.rawValue) scans=0")
+        }
+        if let knownID {
+            let known = actions.retrievePeripherals(knownID)
+            if let candidate = known.first {
+                actions.log("recover reason=\(reason.rawValue) source=known \(XiaomiBLELogRedaction.identifier(knownID)) hits=\(known.count)")
+                candidate.connect()
+                return
+            }
+            actions.log("recover reason=\(reason.rawValue) source=known \(XiaomiBLELogRedaction.identifier(knownID)) hits=0")
+        }
+        let connected = actions.retrieveConnectedPeripherals()
+        if let candidate = connected.first {
+            actions.log("recover reason=\(reason.rawValue) source=connected \(XiaomiBLELogRedaction.identifier(candidate.identifier)) count=\(connected.count)")
+            candidate.connect()
+            return
+        }
+        actions.log("recover reason=\(reason.rawValue) source=connected count=0")
+        guard backoff.beginScan() else {
+            actions.log("recover reason=\(reason.rawValue) result=scan-exhausted scans=\(backoff.scans)")
+            actions.setState(.failed("未找到小米遥控器"))
+            return
+        }
+        actions.log("recover reason=\(reason.rawValue) source=scan attempt=\(backoff.scans)/\(policy.maxScans)")
+        actions.setState(.scanning)
+        actions.startScan()
+        scanWindowTask = scheduler.schedule(after: policy.scanWindow) { [weak self] in
+            guard let self, self.isActive else { return }
+            self.scanWindowTask = nil
+            self.handleScanWindowExpired()
+        }
+    }
+
+    private func handleScanWindowExpired() {
+        guard isActive else { return }
+        actions.log("scan-window-expired scans=\(backoff.scans)")
+        actions.stopScan()
+        guard let delay = backoff.delayAfterFailedScan() else {
+            actions.log("scan-budget-exhausted scans=\(backoff.scans)")
+            actions.setState(.failed("未找到小米遥控器"))
+            return
+        }
+        actions.log("scan-backoff delay=\(Int(delay)) next=\(backoff.scans + 1)")
+        actions.setState(.reconnecting)
+        pendingTask = scheduler.schedule(after: delay) { [weak self] in
+            guard let self, self.isActive else { return }
+            self.pendingTask = nil
+            self.recover(reason: .backoff)
+        }
+    }
+}
+
 final class XiaomiBluetoothBridge: NSObject {
     weak var delegate: XiaomiBluetoothBridgeDelegate?
 
     private(set) var state: XiaomiBLEState {
         didSet {
             guard oldValue != state else { return }
+            logSink("state \(Self.redactedStateDescription(state))")
             delegate?.xiaomiBLE(self, didChange: state)
         }
     }
@@ -68,10 +255,15 @@ final class XiaomiBluetoothBridge: NSObject {
         return false
     }
 
+    private let logSink: (String) -> Void
+    private var coordinator: XiaomiBLEReconnectCoordinator!
+
     private var central: CBCentralManager?
     private var running = false
     private var targetPeripheral: CBPeripheral?
-    private var knownID: UUID?
+    private var pendingCentralReason: XiaomiBLERecoveryReason = .bluetoothRestart
+
+    var knownPeripheralID: UUID? { coordinator?.knownID }
     private var transmitCharacteristic: CBCharacteristic?
     private var audioCharacteristic: CBCharacteristic?
     private var controlCharacteristic: CBCharacteristic?
@@ -92,22 +284,84 @@ final class XiaomiBluetoothBridge: NSObject {
     private var deviceName = ""
     private var modelCheckCompleted = false
 
-    init(delegate: XiaomiBluetoothBridgeDelegate?) {
+    init(delegate: XiaomiBluetoothBridgeDelegate?,
+         knownIDURL: URL? = nil,
+         scanPolicy: XiaomiBLEScanPolicy = .standard,
+         scheduler: XiaomiBLEScheduling? = nil,
+         log: ((String) -> Void)? = nil) {
         self.delegate = delegate
+        self.logSink = log ?? Self.defaultLog
         self.state = .stopped
         super.init()
+        let store = XiaomiBLEKnownIDStore(fileURL: knownIDURL ?? Self.defaultKnownIDURL())
+        let actions = XiaomiBLEReconnectActions(
+            retrievePeripherals: { [weak self] identifier in
+                guard let self, let central = self.central, central.state == .poweredOn else { return [] }
+                return central.retrievePeripherals(withIdentifiers: [identifier]).map { self.candidate(for: $0) }
+            },
+            retrieveConnectedPeripherals: { [weak self] in
+                guard let self, let central = self.central, central.state == .poweredOn else { return [] }
+                let service = CBUUID(string: ATVVProtocol.serviceUUID)
+                return central.retrieveConnectedPeripherals(withServices: [service])
+                    .filter { self.isPlausibleName($0.name) }
+                    .map { self.candidate(for: $0) }
+            },
+            startScan: { [weak self] in self?.performScan() },
+            stopScan: { [weak self] in self?.central?.stopScan() },
+            setState: { [weak self] state in self?.state = state },
+            log: { [weak self] line in self?.logSink(line) }
+        )
+        self.coordinator = XiaomiBLEReconnectCoordinator(
+            store: store,
+            policy: scanPolicy,
+            scheduler: scheduler ?? XiaomiBLEDispatchScheduler(),
+            actions: actions
+        )
+    }
+
+    private static func defaultLog(_ message: String) {
+        Logger(subsystem: "io.github.woyin.orangebeam", category: "xiaomi-ble")
+            .notice("\(message, privacy: .public)")
+    }
+
+    private static func defaultKnownIDURL() -> URL? {
+        AppStorage.supportDir("Orange Beam")?.appendingPathComponent("xiaomi-ble-known-id.txt")
+    }
+
+    static func redactedStateDescription(_ state: XiaomiBLEState) -> String {
+        switch state {
+        case .stopped:
+            return "stopped"
+        case .unavailable(let message):
+            return "unavailable(\(message))"
+        case .scanning:
+            return "scanning"
+        case .connecting:
+            return "connecting"
+        case .discovering:
+            return "discovering"
+        case .ready(let name):
+            return "ready(\(XiaomiBLELogRedaction.deviceName(name)))"
+        case .reconnecting:
+            return "reconnecting"
+        case .failed(let message):
+            return "failed(\(message))"
+        }
     }
 
     func start() {
         guard !running else { return }
         running = true
         installWakeObserverIfNeeded()
+        coordinator.activate()
+        logSink("start known=\(XiaomiBLELogRedaction.identifier(coordinator.knownID))")
         if central == nil {
+            pendingCentralReason = .start
             central = CBCentralManager(delegate: self, queue: .main)
         }
         switch central?.state ?? .unknown {
         case .poweredOn:
-            beginScanOrReconnect()
+            beginScanOrReconnect(reason: .start)
         case .unauthorized:
             state = .unavailable("蓝牙权限未授权")
         case .poweredOff:
@@ -122,11 +376,45 @@ final class XiaomiBluetoothBridge: NSObject {
     func stop() {
         running = false
         removeWakeObserver()
+        coordinator.deactivate()
         resetForCentralUnavailable()
         central?.delegate = nil
         central = nil
-        knownID = nil
+        // Keep the persisted known identifier so the next start can reconnect
+        // without falling back to an indefinite scan.
         state = .stopped
+        logSink("stop known=\(XiaomiBLELogRedaction.identifier(coordinator.knownID))")
+    }
+
+    /// Explicit recovery trigger: re-check the persisted peripheral and remotes
+    /// already connected to the system, reset scan backoff, then scan briefly.
+    func recoverConnection() {
+        guard running, !isReady, targetPeripheral == nil else { return }
+        reconnectWorkItem?.cancel()
+        reconnectWorkItem = nil
+        link = XiaomiBLELink()
+        if central == nil {
+            pendingCentralReason = .explicit
+            central = CBCentralManager(delegate: self, queue: .main)
+        }
+        logSink("recover trigger=explicit known=\(XiaomiBLELogRedaction.identifier(coordinator.knownID))")
+        switch central?.state ?? .unknown {
+        case .poweredOn:
+            beginScanOrReconnect(reason: .explicit)
+        case .unauthorized:
+            state = .unavailable("蓝牙权限未授权")
+        case .poweredOff:
+            state = .unavailable("蓝牙已关闭")
+        case .unsupported:
+            state = .unavailable("不支持蓝牙")
+        default:
+            break
+        }
+    }
+
+    func reconnectIfNeeded() {
+        guard running, !isReady, targetPeripheral == nil else { return }
+        recoverConnection()
     }
 
     func openMicrophone() {
@@ -142,18 +430,14 @@ final class XiaomiBluetoothBridge: NSObject {
 
     // MARK: - Scan / Connect
 
-    private func beginScanOrReconnect() {
+    private func beginScanOrReconnect(reason: XiaomiBLERecoveryReason) {
         guard running, let central, central.state == .poweredOn, targetPeripheral == nil,
               reconnectWorkItem == nil else { return }
-        if let knownID, let known = central.retrievePeripherals(withIdentifiers: [knownID]).first {
-            connect(known)
-        } else {
-            startScan()
-        }
+        coordinator.recover(reason: reason)
     }
 
-    private func startScan() {
-        guard running, let central, central.state == .poweredOn else { return }
+    private func performScan() {
+        guard running, let central, central.state == .poweredOn, targetPeripheral == nil else { return }
         central.stopScan()
         state = .scanning
         let service = CBUUID(string: ATVVProtocol.serviceUUID)
@@ -161,12 +445,12 @@ final class XiaomiBluetoothBridge: NSObject {
             withServices: [service],
             options: [CBCentralManagerScanOptionAllowDuplicatesKey: false]
         )
-        let connected = central.retrieveConnectedPeripherals(withServices: [service])
-        for peripheral in connected {
-            if isPlausibleName(peripheral.name) {
-                connect(peripheral)
-                break
-            }
+        logSink("scan-start scans=\(coordinator.scanAttempts)")
+    }
+
+    private func candidate(for peripheral: CBPeripheral) -> XiaomiBLEReconnectCandidate {
+        XiaomiBLEReconnectCandidate(identifier: peripheral.identifier, name: peripheral.name) { [weak self] in
+            self?.connect(peripheral)
         }
     }
 
@@ -174,28 +458,35 @@ final class XiaomiBluetoothBridge: NSObject {
         guard running, central?.state == .poweredOn, targetPeripheral == nil else { return }
         central?.stopScan()
         targetPeripheral = peripheral
-        knownID = peripheral.identifier
+        coordinator.remember(peripheral.identifier)
         peripheral.delegate = self
         deviceName = peripheral.name ?? ""
         link.connect(now: now)
         armDeadline()
         state = .connecting
+        logSink("connect \(XiaomiBLELogRedaction.identifier(peripheral.identifier)) \(XiaomiBLELogRedaction.deviceName(peripheral.name))")
         central?.connect(peripheral, options: nil)
     }
 
     private func scheduleReconnect(_ message: String) {
+        coordinator.cancelScheduledWork()
         guard running, let delay = link.retryDelay() else {
-            if running { state = .failed(message) }
+            if running {
+                logSink("retry-exhausted reason=\(message)")
+                state = .failed(message)
+            }
             return
         }
         state = .reconnecting
+        logSink("retry-scheduled delay=\(Int(delay)) reason=\(message)")
         let item = DispatchWorkItem { [weak self] in
             guard let self, self.running else { return }
             self.reconnectWorkItem = nil
             if self.central == nil {
+                self.pendingCentralReason = .retry
                 self.central = CBCentralManager(delegate: self, queue: .main)
             } else {
-                self.beginScanOrReconnect()
+                self.beginScanOrReconnect(reason: .retry)
             }
         }
         reconnectWorkItem = item
@@ -453,12 +744,16 @@ final class XiaomiBluetoothBridge: NSObject {
     }
 
     private func handleWake() {
-        guard running, !isReady, targetPeripheral == nil, reconnectWorkItem == nil else { return }
+        guard running, !isReady, targetPeripheral == nil else { return }
         link = XiaomiBLELink()
+        reconnectWorkItem?.cancel()
+        reconnectWorkItem = nil
+        logSink("wake known=\(XiaomiBLELogRedaction.identifier(coordinator.knownID))")
         if central == nil {
+            pendingCentralReason = .wake
             central = CBCentralManager(delegate: self, queue: .main)
         } else {
-            beginScanOrReconnect()
+            beginScanOrReconnect(reason: .wake)
         }
     }
 }
@@ -469,6 +764,7 @@ extension XiaomiBluetoothBridge: CBCentralManagerDelegate {
     private func resetForCentralUnavailable() {
         reconnectWorkItem?.cancel()
         reconnectWorkItem = nil
+        coordinator.cancelScheduledWork()
         if central?.state == .poweredOn {
             central?.stopScan()
             if let targetPeripheral { central?.cancelPeripheralConnection(targetPeripheral) }
@@ -481,7 +777,10 @@ extension XiaomiBluetoothBridge: CBCentralManagerDelegate {
         guard running, central === self.central else { return }
         switch central.state {
         case .poweredOn:
-            beginScanOrReconnect()
+            let reason = pendingCentralReason
+            pendingCentralReason = .bluetoothRestart
+            logSink("central powered-on reason=\(reason.rawValue)")
+            beginScanOrReconnect(reason: reason)
         case .unauthorized:
             resetForCentralUnavailable()
             state = .unavailable("蓝牙权限未授权")
@@ -511,6 +810,8 @@ extension XiaomiBluetoothBridge: CBCentralManagerDelegate {
         let advertisedName = advertisementData[CBAdvertisementDataLocalNameKey] as? String
         let name = peripheral.name ?? advertisedName
         guard isPlausibleName(name) else { return }
+        coordinator.discovered(peripheral.identifier)
+        logSink("discover \(XiaomiBLELogRedaction.identifier(peripheral.identifier)) \(XiaomiBLELogRedaction.deviceName(name))")
         connect(peripheral)
     }
 

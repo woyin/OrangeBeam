@@ -9,8 +9,14 @@ protocol VoiceSessionBridge: AnyObject {
     func stop()
     func openMicrophone()
     func closeMicrophone()
+    /// Ask the bridge to actively recover a stalled connection.
+    func recoverConnection()
 }
 extension XiaomiBluetoothBridge: VoiceSessionBridge {}
+extension VoiceSessionBridge {
+    /// Default no-op keeps older mocks and bridges without recovery support compatible.
+    func recoverConnection() {}
+}
 
 protocol VoiceSessionAudio: AnyObject {
     var isReady: Bool { get }
