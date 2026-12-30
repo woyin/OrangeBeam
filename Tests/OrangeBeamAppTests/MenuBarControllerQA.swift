@@ -3,8 +3,106 @@ import AppKit
 import Foundation
 import OrangeBeamCore
 
+private func menuBarGlyphMask(scale: Int) throws -> [[Bool]] {
+    guard let glyph = MenuBarController.statusGlyph() else {
+        throw MessageError("MenuBar glyph is unavailable")
+    }
+    guard glyph.size == NSSize(width: 18.0, height: 18.0), glyph.isTemplate,
+          !glyph.representations.isEmpty else {
+        throw MessageError("MenuBar glyph must be an 18x18 template image: size=\(glyph.size) template=\(glyph.isTemplate)")
+    }
+    let pixels = 18 * scale
+    guard let rep = NSBitmapImageRep(
+        bitmapDataPlanes: nil,
+        pixelsWide: pixels,
+        pixelsHigh: pixels,
+        bitsPerSample: 8,
+        samplesPerPixel: 4,
+        hasAlpha: true,
+        isPlanar: false,
+        colorSpaceName: .deviceRGB,
+        bytesPerRow: 0,
+        bitsPerPixel: 0
+    ) else {
+        throw MessageError("Cannot allocate menu bar glyph bitmap")
+    }
+    rep.size = NSSize(width: 18.0, height: 18.0)
+    guard let context = NSGraphicsContext(bitmapImageRep: rep) else {
+        throw MessageError("Cannot create menu bar glyph context")
+    }
+    NSGraphicsContext.saveGraphicsState()
+    NSGraphicsContext.current = context
+    NSColor.white.setFill()
+    NSRect(x: 0, y: 0, width: 18.0, height: 18.0).fill()
+    glyph.draw(in: NSRect(x: 0, y: 0, width: 18.0, height: 18.0),
+               from: .zero, operation: .sourceOver, fraction: 1.0)
+    NSGraphicsContext.restoreGraphicsState()
+    var mask: [[Bool]] = []
+    for y in 0..<pixels {
+        var row: [Bool] = []
+        for x in 0..<pixels {
+            guard let color = rep.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB) else {
+                throw MessageError("Cannot sample menu bar glyph pixel")
+            }
+            row.append(color.brightnessComponent < 0.5)
+        }
+        mask.append(row)
+    }
+    return mask
+}
+
+private func inkRuns(_ row: [Bool]) -> [Int] {
+    var runs: [Int] = []
+    var start: Int?
+    for (index, ink) in row.enumerated() {
+        if ink && start == nil { start = index }
+        if !ink, let begin = start {
+            runs.append(index - begin)
+            start = nil
+        }
+    }
+    if let begin = start { runs.append(row.count - begin) }
+    return runs
+}
+
+/// Verifies the menu bar template glyph is symmetric, centred, and keeps the
+/// ring plus three distinct waveform bars readable at 1x and 2x.
+private func qaMenuBarGlyph() throws {
+    for scale in [1, 2] {
+        let mask = try menuBarGlyphMask(scale: scale)
+        let pixels = 18 * scale
+        func ink(_ x: Int, _ y: Int) -> Bool { mask[y][x] }
+        for y in 0..<pixels {
+            for x in 0..<pixels {
+                guard ink(x, y) == ink(pixels - 1 - x, y),
+                      ink(x, y) == ink(x, pixels - 1 - y) else {
+                    throw MessageError("MenuBar glyph is not symmetric at \(scale)x: (\(x),\(y))")
+                }
+            }
+        }
+        let centerRow = Array(mask[pixels / 2])
+        let rowRuns = inkRuns(centerRow)
+        guard rowRuns.count == 5, rowRuns[0] == rowRuns[4], rowRuns[1] == rowRuns[3] else {
+            throw MessageError("MenuBar glyph center row must show ring + 3 bars at \(scale)x: \(rowRuns)")
+        }
+        let centerColumn = (0..<pixels).map { mask[$0][pixels / 2] }
+        let centerRuns = inkRuns(centerColumn)
+        let sideColumn = (0..<pixels).map { mask[$0][pixels / 2 - 3 * scale] }
+        let sideRuns = inkRuns(sideColumn)
+        guard centerRuns.count == 3, sideRuns.count == 3,
+              centerRuns[1] > sideRuns[1], sideRuns[1] > 0 else {
+            throw MessageError("MenuBar glyph waveform bars must be centred with a taller middle bar at \(scale)x: center=\(centerRuns) side=\(sideRuns)")
+        }
+        let inkCount = mask.flatMap { $0 }.filter { $0 }.count
+        guard inkCount > pixels * pixels / 8 else {
+            throw MessageError("MenuBar glyph coverage too small at \(scale)x: \(inkCount)")
+        }
+    }
+}
+
 /// Verifies the menu bar item renders supplied state without touching a remote.
 func qaMenuBar() throws {
+    try qaMenuBarGlyph()
     for (style, background) in [(NSAppearance.Name.aqua, 1.0), (.darkAqua, 0.0)] {
         guard let appearance = NSAppearance(named: style) else { throw MessageError("Missing appearance") }
         var contrast = 0.0

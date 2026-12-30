@@ -275,30 +275,24 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         }
     }
 
-    /// Menu bar glyph: the app icon's lamp, light cone and pool as a template
-    /// image, so macOS tints it for light, dark and highlighted menu bars.
-    private static func statusGlyph() -> NSImage? {
+    /// Menu bar glyph: F1's ring with three rounded vertical waveform bars as a
+    /// template image, so macOS tints it for light, dark and highlighted menu
+    /// bars. Coordinates sit on the 1x pixel grid (integer bounds at 18x18pt),
+    /// keeping the ring and bars crisp at both 1x and 2x.
+    static func statusGlyph() -> NSImage? {
         let image = NSImage(size: NSSize(width: 18.0, height: 18.0), flipped: false) { _ in
-            let ink = { (alpha: CGFloat) -> NSColor in
-                NSColor(srgbRed: 0.0, green: 0.0, blue: 0.0, alpha: alpha)
+            NSColor.black.setFill()
+            NSColor.black.setStroke()
+            let ring = NSBezierPath(ovalIn: NSRect(x: 2.0, y: 2.0, width: 14.0, height: 14.0))
+            ring.lineWidth = 2.0
+            ring.stroke()
+            for bar in [
+                NSRect(x: 5.0, y: 6.0, width: 2.0, height: 6.0),
+                NSRect(x: 8.0, y: 5.0, width: 2.0, height: 8.0),
+                NSRect(x: 11.0, y: 6.0, width: 2.0, height: 6.0),
+            ] {
+                NSBezierPath(roundedRect: bar, xRadius: 1.0, yRadius: 1.0).fill()
             }
-            ink(1.0).setFill()
-            NSBezierPath(rect: NSRect(x: 8.4, y: 16.2, width: 1.2, height: 1.6)).fill()
-            NSBezierPath(
-                roundedRect: NSRect(x: 5.5, y: 13.4, width: 7.0, height: 3.0),
-                xRadius: 1.3,
-                yRadius: 1.3
-            ).fill()
-            let cone = NSBezierPath()
-            cone.move(to: NSPoint(x: 7.0, y: 13.4))
-            cone.line(to: NSPoint(x: 11.0, y: 13.4))
-            cone.line(to: NSPoint(x: 15.2, y: 4.4))
-            cone.line(to: NSPoint(x: 2.8, y: 4.4))
-            cone.close()
-            ink(0.45).setFill()
-            cone.fill()
-            ink(1.0).setFill()
-            NSBezierPath(ovalIn: NSRect(x: 2.0, y: 1.6, width: 14.0, height: 4.6)).fill()
             return true
         }
         image.isTemplate = true
