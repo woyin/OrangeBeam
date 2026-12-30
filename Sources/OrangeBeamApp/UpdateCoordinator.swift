@@ -53,19 +53,102 @@ protocol UpdateEnvironment: AnyObject {
     func setUpdateMessage(_ text: String)
     func updateAlert(title: String, detail: String, buttons: [String]) -> Int
     func openUpdateURL(_ text: String)
+    /// Quit gracefully so the detached replacement helper can install the
+    /// verified update and relaunch the app.
+    func quitForSelfUpdate()
 }
 
-/// Owns scheduled/manual update checks, result presentation and the Homebrew
-/// upgrade guidance. Network and parsing stay in `UpdateChecker`.
+/// Downloads, verifies and installs a release into the running bundle.
+/// Injected so tests can characterize the flow without touching the network
+/// or the real application bundle.
+protocol SelfUpdateInstalling: AnyObject {
+    var isInstalling: Bool { get }
+    @discardableResult
+    func startInstall(
+        downloadURL: URL,
+        expectedSHA256: String,
+        progress: @escaping (AppDownloadProgress) -> Void,
+        completion: @escaping (Result<AppUpdateResult, Error>) -> Void
+    ) -> Bool
+}
+
+/// Production implementation backed by `AppSelfUpdater`. The blocking
+/// download/verify/replace work runs off the main thread; progress and
+/// completion are delivered on the main thread.
+final class AppSelfUpdateService: SelfUpdateInstalling {
+    private let configuration: () -> AppSelfUpdaterConfiguration?
+    private var running = false
+
+    init(
+        configuration: @escaping () -> AppSelfUpdaterConfiguration? = AppSelfUpdateService.runningAppConfiguration
+    ) {
+        self.configuration = configuration
+    }
+
+    var isInstalling: Bool { running }
+
+    static func runningAppConfiguration() -> AppSelfUpdaterConfiguration? {
+        let bundle = Bundle.main.bundleURL
+        guard bundle.pathExtension.lowercased() == "app" else { return nil }
+        return AppSelfUpdaterConfiguration(
+            currentVersion: UpdateChecker.packageVersion,
+            destinationAppURL: bundle,
+            oldProcessIdentifier: getpid(),
+            waitTimeout: 60
+        )
+    }
+
+    @discardableResult
+    func startInstall(
+        downloadURL: URL,
+        expectedSHA256: String,
+        progress: @escaping (AppDownloadProgress) -> Void,
+        completion: @escaping (Result<AppUpdateResult, Error>) -> Void
+    ) -> Bool {
+        guard !running, let configuration = configuration() else { return false }
+        running = true
+        let updater = AppSelfUpdater(configuration: configuration)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let result: Result<AppUpdateResult, Error>
+            do {
+                result = .success(
+                    try updater.update(
+                        from: downloadURL,
+                        expectedSHA256: expectedSHA256,
+                        progress: progress
+                    )
+                )
+            } catch {
+                result = .failure(error)
+            }
+            DispatchQueue.main.async {
+                self?.running = false
+                completion(result)
+            }
+        }
+        return true
+    }
+}
+
+/// Owns scheduled/manual update checks, result presentation, the self-update
+/// flow and Homebrew upgrade guidance. Network and parsing stay in
+/// `UpdateChecker`; verification and bundle replacement stay in
+/// `AppSelfUpdater`.
 final class UpdateCoordinator {
     weak var environment: UpdateEnvironment?
     private let checker: UpdateChecking
     private let installedWithHomebrew: () -> Bool
+    private let installDirectoryWritable: () -> Bool
+    private let isAppBundle: () -> Bool
+    private let selfUpdater: SelfUpdateInstalling
     private let unixClock: () -> UInt64
     private var lastSettings: Settings?
     private var clockObserver: NSObjectProtocol?
     private var wakeObserver: NSObjectProtocol?
     private var isFinishingCheck = false
+    private var isStartingSelfUpdate = false
+    private var hasInstalledUpdate = false
+    private var lastProgressMessage: String?
 
     /// Exact monotonic deadline for the next scheduled check, or nil when no
     /// wakeup is needed. Safe to read from the maintenance scheduler.
@@ -76,10 +159,16 @@ final class UpdateCoordinator {
     init(
         checker: UpdateChecking = UpdateChecker(),
         installedWithHomebrew: @escaping () -> Bool = UpdateChecker.installedWithHomebrew,
+        installDirectoryWritable: @escaping () -> Bool = UpdateCoordinator.installDirectoryWritable,
+        isAppBundle: @escaping () -> Bool = UpdateCoordinator.runningFromAppBundle,
+        selfUpdater: SelfUpdateInstalling = AppSelfUpdateService(),
         unixClock: @escaping () -> UInt64 = { UInt64(Date().timeIntervalSince1970) }
     ) {
         self.checker = checker
         self.installedWithHomebrew = installedWithHomebrew
+        self.installDirectoryWritable = installDirectoryWritable
+        self.isAppBundle = isAppBundle
+        self.selfUpdater = selfUpdater
         self.unixClock = unixClock
         checker.onScheduleChange = { [weak self] in self?.refreshDeadline() }
         clockObserver = NotificationCenter.default.addObserver(
@@ -111,6 +200,15 @@ final class UpdateCoordinator {
         checker.availableUpdate
     }
 
+    static func runningFromAppBundle() -> Bool {
+        Bundle.main.bundleURL.pathExtension.lowercased() == "app"
+    }
+
+    static func installDirectoryWritable() -> Bool {
+        let parent = Bundle.main.bundleURL.deletingLastPathComponent()
+        return access(parent.path, W_OK | X_OK) == 0
+    }
+
     /// Preserve the startup grace period before the first scheduled check.
     func start(now: TimeInterval) {
         checker.deferNextCheck(now: now, delay: 30)
@@ -135,6 +233,12 @@ final class UpdateCoordinator {
     }
 
     func menuAction() {
+        if isStartingSelfUpdate || selfUpdater.isInstalling || hasInstalledUpdate {
+            environment?.setUpdateMessage(
+                hasInstalledUpdate ? "更新已安装，正在重启应用…" : "正在下载或安装更新，请稍候…"
+            )
+            return
+        }
         if let known = checker.availableUpdate {
             offerUpdate(version: known.version, url: known.url)
             return
@@ -251,32 +355,187 @@ final class UpdateCoordinator {
         onScheduleChange?()
     }
 
+    // MARK: Self-update flow
+
     private func offerUpdate(version: String, url: String) {
         guard let environment else { return }
+        if isStartingSelfUpdate || selfUpdater.isInstalling || hasInstalledUpdate {
+            environment.setUpdateMessage(
+                hasInstalledUpdate ? "更新已安装，正在重启应用…" : "正在下载或安装更新，请稍候…"
+            )
+            return
+        }
         let current = UpdateChecker.packageVersion.asString
         let destination = UpdateChecker.safeReleaseURL(url)
-        if installedWithHomebrew() {
+        let known = checker.availableUpdate
+        let release = Release(
+            tag: "v\(version)",
+            prerelease: false,
+            url: destination,
+            downloadURL: known?.downloadURL,
+            sha256: known?.sha256
+        )
+        let availability = SelfUpdateAvailability.evaluate(
+            release: release,
+            installedViaHomebrew: installedWithHomebrew(),
+            installDirectoryWritable: installDirectoryWritable(),
+            isAppBundle: isAppBundle()
+        )
+        switch availability {
+        case let .direct(downloadURL, sha256):
             let choice = environment.updateAlert(
                 title: "发现新版本 \(version)",
-                detail: "当前版本 \(current)。通过 Homebrew 安装的，请在终端运行：\n\(UpdateChecker.brewUpgradeCommand)",
-                buttons: ["复制更新命令", "查看更新内容", "稍后"]
+                detail: "当前版本 \(current)。可以立即下载、校验并自动重启完成更新；失败时会保留当前应用。",
+                buttons: ["立即更新", "打开发布页", "稍后"]
             )
             switch choice {
             case 0:
-                let board = NSPasteboard.general
-                board.clearContents()
-                board.setString(UpdateChecker.brewUpgradeCommand, forType: .string)
-                environment.setUpdateMessage("已复制：\(UpdateChecker.brewUpgradeCommand)")
+                startSelfUpdate(
+                    version: version,
+                    destination: destination,
+                    downloadURL: downloadURL,
+                    sha256: sha256
+                )
             case 1:
                 environment.openUpdateURL(destination)
             default:
                 break
             }
-        } else {
+        case let .homebrew(downloadURL, sha256, brewCommand):
             let choice = environment.updateAlert(
                 title: "发现新版本 \(version)",
-                detail: "当前版本 \(current)。",
-                buttons: ["打开下载页", "稍后"]
+                detail: "当前版本 \(current)。检测到通过 Homebrew 安装，建议在终端运行：\n\(brewCommand)\n也可以直接覆盖更新（下载后校验 SHA-256，失败会保留当前应用）。",
+                buttons: ["直接覆盖更新", "打开发布页", "稍后"]
+            )
+            switch choice {
+            case 0:
+                startSelfUpdate(
+                    version: version,
+                    destination: destination,
+                    downloadURL: downloadURL,
+                    sha256: sha256
+                )
+            case 1:
+                environment.openUpdateURL(destination)
+            default:
+                break
+            }
+        case let .openWeb(fallbackURL, reason):
+            let choice = environment.updateAlert(
+                title: "发现新版本 \(version)",
+                detail: "当前版本 \(current)。\(fallbackText(reason))",
+                buttons: ["打开发布页", "稍后"]
+            )
+            if choice == 0 {
+                environment.openUpdateURL(UpdateChecker.safeReleaseURL(fallbackURL))
+            }
+        }
+    }
+
+    private func fallbackText(_ reason: SelfUpdateFallbackReason) -> String {
+        switch reason {
+        case .notAppBundle:
+            return "当前不是通过 .app 应用包运行，无法自动安装，请打开发布页下载。"
+        case .missingAsset:
+            return "该版本缺少 macOS 安装包，请打开发布页下载。"
+        case .untrustedDownloadURL:
+            return "更新下载地址未通过安全校验，请打开发布页下载。"
+        case .missingSHA256:
+            return "该版本缺少 SHA-256 校验值，无法安全自动更新，请打开发布页下载。"
+        case .readOnlyInstallLocation:
+            return "当前应用所在目录不可写，请打开发布页下载后手动安装。"
+        }
+    }
+
+    private func startSelfUpdate(
+        version: String,
+        destination: String,
+        downloadURL: String,
+        sha256: String
+    ) {
+        guard let environment else { return }
+        guard !isStartingSelfUpdate, !selfUpdater.isInstalling, !hasInstalledUpdate else {
+            environment.setUpdateMessage("正在下载或安装更新，请稍候…")
+            return
+        }
+        guard let url = URL(string: downloadURL), isTrustedDownloadURL(downloadURL) else {
+            environment.setUpdateMessage("更新下载地址未通过安全校验，请打开发布页下载。")
+            environment.openUpdateURL(UpdateChecker.safeReleaseURL(destination))
+            return
+        }
+        guard let expected = parseSHA256Digest(sha256) else {
+            environment.setUpdateMessage("该版本缺少有效的 SHA-256 校验值，请打开发布页下载。")
+            environment.openUpdateURL(UpdateChecker.safeReleaseURL(destination))
+            return
+        }
+        isStartingSelfUpdate = true
+        lastProgressMessage = nil
+        environment.setUpdateMessage("正在下载更新 \(version)…")
+        environment.refreshUpdatePresentation()
+        let started = selfUpdater.startInstall(
+            downloadURL: url,
+            expectedSHA256: expected,
+            progress: { [weak self] progress in
+                guard let self else { return }
+                if Thread.isMainThread {
+                    self.reportProgress(progress)
+                } else {
+                    DispatchQueue.main.async { self.reportProgress(progress) }
+                }
+            },
+            completion: { [weak self] result in
+                self?.finishSelfUpdate(version: version, result: result)
+            }
+        )
+        if !started {
+            isStartingSelfUpdate = false
+            lastProgressMessage = nil
+            environment.setUpdateMessage("无法开始更新，请打开发布页手动下载。")
+            environment.refreshUpdatePresentation()
+        }
+    }
+
+    private func reportProgress(_ progress: AppDownloadProgress) {
+        guard let environment, isStartingSelfUpdate else { return }
+        let text: String
+        if let expected = progress.expectedBytes, expected > 0 {
+            let percent = min(100, max(0, Int((Double(progress.bytesReceived) / Double(expected) * 100).rounded())))
+            if percent >= 100 {
+                text = "下载完成，正在校验并安装更新…"
+            } else {
+                text = "正在下载更新… \(percent)%"
+            }
+        } else {
+            let megabytes = Double(progress.bytesReceived) / (1024 * 1024)
+            text = String(format: "正在下载更新… %.1f MB", megabytes)
+        }
+        guard text != lastProgressMessage else { return }
+        lastProgressMessage = text
+        environment.setUpdateMessage(text)
+    }
+
+    private func finishSelfUpdate(version: String, result: Result<AppUpdateResult, Error>) {
+        isStartingSelfUpdate = false
+        lastProgressMessage = nil
+        guard let environment else { return }
+        switch result {
+        case let .success(update):
+            hasInstalledUpdate = true
+            environment.setUpdateMessage("更新已校验，正在重启以完成安装 \(update.version)…")
+            environment.refreshUpdatePresentation()
+            environment.quitForSelfUpdate()
+        case let .failure(error):
+            let text = errorMessage(error)
+            logStandardError("SELF-UPDATE failed: \(text)")
+            environment.setUpdateMessage("更新失败，原应用保持不变：\(text)")
+            environment.refreshUpdatePresentation()
+            let destination = UpdateChecker.safeReleaseURL(
+                checker.availableUpdate?.url ?? UpdateChecker.releasesPage
+            )
+            let choice = environment.updateAlert(
+                title: "更新失败",
+                detail: "\(text)\n\n更新未完成，原应用保持不变（如已开始替换会自动回滚）。",
+                buttons: ["打开发布页", "好"]
             )
             if choice == 0 {
                 environment.openUpdateURL(destination)

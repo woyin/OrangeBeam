@@ -11,13 +11,35 @@ final class UpdateChecker {
 
         var availableUpdate: AvailableUpdate? {
             guard case let .available(version, release) = self else { return nil }
-            return AvailableUpdate(version: version.asString, url: UpdateChecker.safeReleaseURL(release.url))
+            return AvailableUpdate(
+                version: version.asString,
+                url: UpdateChecker.safeReleaseURL(release.url),
+                downloadURL: release.downloadURL,
+                sha256: release.sha256.flatMap(parseSHA256Digest)
+            )
         }
     }
 
+    /// An update offered by the release feed. `downloadURL` and `sha256` are
+    /// nil when the release lacks the macOS asset or a valid digest; the
+    /// self-update flow then falls back to opening the release page.
     struct AvailableUpdate: Equatable {
         let version: String
         let url: String
+        let downloadURL: String?
+        let sha256: String?
+
+        init(
+            version: String,
+            url: String,
+            downloadURL: String? = nil,
+            sha256: String? = nil
+        ) {
+            self.version = version
+            self.url = url
+            self.downloadURL = downloadURL
+            self.sha256 = sha256
+        }
     }
 
     private struct FetchFailure: Error {
@@ -44,7 +66,6 @@ final class UpdateChecker {
         return value
     }
 
-    static let brewUpgradeCommand = "brew upgrade --cask orange-beam"
     /// How often a due check is re-evaluated after it ran, failed or did not
     /// start (for example while offline). Short enough that a network that
     /// comes up later is retried, long enough not to hammer GitHub.
@@ -98,6 +119,8 @@ final class UpdateChecker {
     }
 
     /// Published releases from the GitHub API response; drafts are skipped.
+    /// Asset fields (download URL and SHA-256 digest) are parsed by
+    /// `Release.parseGitHubReleases` and stay nil when unavailable.
     static func parseReleases(_ data: Data) throws -> [Release] {
         let object: Any
         do {
@@ -105,27 +128,14 @@ final class UpdateChecker {
         } catch {
             throw MessageError(error.localizedDescription)
         }
-        guard let list = object as? [[String: Any]] else {
+        guard object is [[String: Any]], let releases = Release.parseGitHubReleases(data) else {
             throw MessageError("GitHub 返回的发布列表格式不对")
         }
-        var releases: [Release] = []
-        for entry in list {
-            if boolValue(entry["draft"]) { continue }
-            guard
-                let tag = entry["tag_name"] as? String,
-                let url = entry["html_url"] as? String
-            else { continue }
-            releases.append(
-                Release(tag: tag, prerelease: boolValue(entry["prerelease"]), url: safeReleaseURL(url))
-            )
+        return releases.map { release in
+            var safe = release
+            safe.url = safeReleaseURL(release.url)
+            return safe
         }
-        return releases
-    }
-
-    private static func boolValue(_ value: Any?) -> Bool {
-        if let flag = value as? Bool { return flag }
-        if let number = value as? NSNumber { return number.boolValue }
-        return false
     }
 
     static func outcome(current: Version, releases: [Release]) -> Outcome {

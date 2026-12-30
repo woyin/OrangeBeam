@@ -12,6 +12,8 @@
 
 **v1.0.6 正式版**：更换为 F1 扁平新图标：橙色圆角主体加白色圆环与三条圆角声波竖条（中间更高），无渐变、阴影或高光；同步更新 `assets/icon/OrangeBeam.svg`、完整 iconset 与 `assets/AppIcon.icns`，新增 `scripts/render-app-icon.swift` 以同一几何批量渲染。菜单栏状态图标改为 18×18 模板图（圆环 + 三条声波竖条），在浅色、深色与高亮菜单栏下由系统着色；新增离线测试校验 1x/2x 对称性、居中与三条竖条可辨识度。
 
+**v1.0.7 正式版**：新增应用内自动更新。更新检查解析 GitHub Release 的 macOS 资产地址与 `sha256:` 摘要；可用时应用直接下载、校验 SHA-256、隔离解压并核对 Bundle ID、版本严格递增、代码签名与图标资源，再通过独立 helper 原子替换并支持失败回滚（失败时保留当前应用）。下载器复用核心 `isTrustedDownloadURL` 白名单（仅 HTTPS 精确匹配 GitHub 下载主机、严格端口与主机校验、拒绝 userinfo、50 MB 上限，并对重定向与最终响应 URL 复验）。Homebrew 安装仍提示 `brew upgrade --cask orange-beam`，同时可选直接覆盖更新；缺资产、缺摘要、只读目录或非 .app 运行等情形回退到发布页。
+
 ## 快速使用
 
 设置面板顶部常驻 Spotlight 与小米遥控器状态。三个分页按设备与用途分为：Spotlight（含演示效果、计时与课堂倒计时）、小米遥控器（含按键映射与语音输入）、系统（设备功能、权限、更新与关于）。

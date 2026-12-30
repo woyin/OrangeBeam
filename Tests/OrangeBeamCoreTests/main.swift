@@ -273,6 +273,7 @@ runATVVProtocolTests()
 runVoiceInputModelTests()
 runHIDMappingModelTests()
 runButtonGestureEngineTests()
+runUpdateTests()
 
 print("OrangeBeamCoreTests: \(passedTests) passed, \(failedTests) failed (\(passedAssertions) assertions)")
 exit(failedTests == 0 ? 0 : 1)

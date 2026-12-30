@@ -1206,6 +1206,11 @@ extension AppController: UpdateEnvironment {
         alert(title, detail, buttons)
     }
     func openUpdateURL(_ text: String) { openURL(text) }
+
+    func quitForSelfUpdate() {
+        logStandardError("UPDATE installed; quitting so the replacement helper can finish")
+        NSApplication.shared.terminate(nil)
+    }
 }
 
 /// AppKit-side effects for the remote session coordinator.

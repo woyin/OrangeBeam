@@ -156,6 +156,7 @@ private final class ScheduleTestEnvironment: UpdateEnvironment {
     func setUpdateMessage(_ text: String) { messages.append(text) }
     func updateAlert(title: String, detail: String, buttons: [String]) -> Int { 1 }
     func openUpdateURL(_ text: String) { opened.append(text) }
+    func quitForSelfUpdate() {}
 }
 
 private func makeScheduleCoordinator(

@@ -89,6 +89,7 @@ private final class QAUpdateEnvironment: UpdateEnvironment {
     var alerts: [Alert] = []
     var opened: [String] = []
     var alertChoice = 1
+    var quitForSelfUpdateCount = 0
 
     func saveLastUpdateCheck(_ timestamp: UInt64) {
         updateLastCheck = timestamp
@@ -102,6 +103,7 @@ private final class QAUpdateEnvironment: UpdateEnvironment {
         return alertChoice
     }
     func openUpdateURL(_ text: String) { opened.append(text) }
+    func quitForSelfUpdate() { quitForSelfUpdateCount += 1 }
 }
 
 /// Characterizes manual/scheduled update flows with a fake network checker and
@@ -121,14 +123,22 @@ func qaUpdateCoordinator() throws {
 
     let page = UpdateChecker.releasesPage
     let valid = page + "/tag/v1.2.3-beta.1"
+    let asset = "https://github.com/woyin/OrangeBeam/releases/download/v1.2.3/Orange-Beam-macos-arm64.zip"
+    let digest = String(repeating: "a", count: 64)
     for brew in [false, true] {
         let checker = QAUpdateChecker()
         let env = QAUpdateEnvironment()
-        let coordinator = UpdateCoordinator(checker: checker, installedWithHomebrew: { brew })
+        let coordinator = UpdateCoordinator(
+            checker: checker,
+            installedWithHomebrew: { brew },
+            installDirectoryWritable: { true },
+            isAppBundle: { true },
+            selfUpdater: QASelfUpdater()
+        )
         coordinator.environment = env
-        env.alertChoice = brew ? 1 : 0
+        env.alertChoice = 1
         for text in [valid, "", "file:///tmp/a", "http://github.com/woyin/OrangeBeam/releases", "https://github.com.evil.test/woyin/OrangeBeam/releases", "https://github.com@evil.test/woyin/OrangeBeam/releases", "https://github.com:444/woyin/OrangeBeam/releases", "https://github.com/other/OrangeBeam/releases", page + "-evil", page + "/tag/%2e%2e", page + "/tag/../other", page + "?next=evil"] {
-            checker.availableUpdate = .init(version: "1.2.3", url: text)
+            checker.availableUpdate = .init(version: "1.2.3", url: text, downloadURL: asset, sha256: digest)
             coordinator.menuAction()
             try require(env.opened.last == (text == valid ? valid : page), "unsafe release link: \(text)")
         }
@@ -205,4 +215,224 @@ func qaUpdateCoordinator() throws {
     try require(demoChecker.maybeCalls.first?.isDemo == true, "demo mode was not forwarded to the checker")
 
     print("PASS update coordinator: startup delay, manual/scheduled results, alerts, status and cooldown")
+}
+
+private final class QASelfUpdater: SelfUpdateInstalling {
+    var isInstalling = false
+    var startResult = true
+    var startCalls: [(url: String, sha: String)] = []
+    var progressHandler: ((AppDownloadProgress) -> Void)?
+    var completion: ((Result<AppUpdateResult, Error>) -> Void)?
+
+    func startInstall(
+        downloadURL: URL,
+        expectedSHA256: String,
+        progress: @escaping (AppDownloadProgress) -> Void,
+        completion: @escaping (Result<AppUpdateResult, Error>) -> Void
+    ) -> Bool {
+        guard startResult else { return false }
+        startCalls.append((downloadURL.absoluteString, expectedSHA256))
+        isInstalling = true
+        progressHandler = progress
+        self.completion = completion
+        return true
+    }
+
+    func succeed(version: String) {
+        isInstalling = false
+        let result = AppUpdateResult(
+            version: version,
+            destinationAppURL: URL(fileURLWithPath: "/tmp/x/Orange Beam.app"),
+            backupURL: URL(fileURLWithPath: "/tmp/x/backup"),
+            logURL: URL(fileURLWithPath: "/tmp/x/install.log"),
+            workingDirectory: URL(fileURLWithPath: "/tmp/x/work"),
+            helperPID: 42,
+            helperExitStatus: nil,
+            replacementCompleted: false
+        )
+        completion?(.success(result))
+    }
+
+    func fail(_ error: Error) {
+        isInstalling = false
+        completion?(.failure(error))
+    }
+}
+
+/// Characterizes the self-update flow with a fake installer: direct install,
+/// Homebrew choice, fallbacks, reentrancy and failure safety.
+func runUpdateSelfUpdateTests() {
+    let page = UpdateChecker.releasesPage
+    let asset = "https://github.com/woyin/OrangeBeam/releases/download/v1.2.3/Orange-Beam-macos-arm64.zip"
+    let digest = String(repeating: "ab", count: 32)
+
+    func makeFlow(
+        brew: Bool = false,
+        writable: Bool = true,
+        bundle: Bool = true
+    ) -> (UpdateCoordinator, QAUpdateChecker, QAUpdateEnvironment, QASelfUpdater) {
+        let checker = QAUpdateChecker()
+        let env = QAUpdateEnvironment()
+        let updater = QASelfUpdater()
+        let coordinator = UpdateCoordinator(
+            checker: checker,
+            installedWithHomebrew: { brew },
+            installDirectoryWritable: { writable },
+            isAppBundle: { bundle },
+            selfUpdater: updater
+        )
+        coordinator.environment = env
+        checker.availableUpdate = .init(
+            version: "1.2.3",
+            url: page + "/tag/v1.2.3",
+            downloadURL: asset,
+            sha256: digest
+        )
+        return (coordinator, checker, env, updater)
+    }
+
+    runTest("update checker parses release asset URL and SHA-256") {
+        let json = #"""
+        [{"tag_name":"v1.2.3","html_url":"https://github.com/woyin/OrangeBeam/releases/tag/v1.2.3","prerelease":false,"draft":false,"assets":[{"name":"Orange-Beam-macos-arm64.zip","browser_download_url":"\#(asset)","digest":"sha256:\#(String(repeating: "AB", count: 32))"}]}]
+        """#
+        let releases = try! UpdateChecker.parseReleases(Data(json.utf8))
+        checkEqual(releases.count, 1)
+        checkEqual(releases.first?.downloadURL, asset)
+        checkEqual(releases.first?.sha256, digest)
+        let outcome = UpdateChecker.Outcome.available(
+            version: Version.parse("1.2.3")!,
+            release: releases[0]
+        )
+        checkEqual(outcome.availableUpdate?.downloadURL, asset)
+        checkEqual(outcome.availableUpdate?.sha256, digest)
+
+        let noAsset = Data(
+            #"[{"tag_name":"v1.2.3","html_url":"https://github.com/woyin/OrangeBeam/releases/tag/v1.2.3"}]"#.utf8
+        )
+        let fallback = try! UpdateChecker.parseReleases(noAsset)
+        check(fallback.first?.downloadURL == nil && fallback.first?.sha256 == nil,
+              "missing asset must stay nil")
+        let badDigest = Data(
+            #"[{"tag_name":"v1.2.3","html_url":"https://github.com/woyin/OrangeBeam/releases/tag/v1.2.3","assets":[{"name":"Orange-Beam-macos-arm64.zip","browser_download_url":"https://github.com/woyin/OrangeBeam/releases/download/v1.2.3/Orange-Beam-macos-arm64.zip","digest":"sha256:xyz"}]}]"#.utf8
+        )
+        let invalid = try! UpdateChecker.parseReleases(badDigest)
+        check(invalid.first?.sha256 == nil, "invalid digest must be dropped")
+    }
+
+    runTest("direct update installs, restarts and blocks reentrancy") {
+        let (coordinator, _, env, updater) = makeFlow()
+        var scheduleChanges = 0
+        coordinator.onScheduleChange = { scheduleChanges += 1 }
+        env.alertChoice = 0
+        coordinator.menuAction()
+        checkEqual(env.alerts.last?.title, "发现新版本 1.2.3")
+        checkEqual(env.alerts.last?.buttons, ["立即更新", "打开发布页", "稍后"])
+        checkEqual(updater.startCalls.count, 1)
+        checkEqual(updater.startCalls.first?.url, asset)
+        checkEqual(updater.startCalls.first?.sha, digest)
+        checkEqual(env.messages.last, "正在下载更新 1.2.3…")
+
+        coordinator.menuAction()
+        checkEqual(env.alerts.count, 1)
+        checkEqual(updater.startCalls.count, 1)
+        checkEqual(env.messages.last, "正在下载或安装更新，请稍候…")
+
+        updater.progressHandler?(AppDownloadProgress(bytesReceived: 512, expectedBytes: 1024))
+        checkEqual(env.messages.last, "正在下载更新… 50%")
+        updater.progressHandler?(AppDownloadProgress(bytesReceived: 1024, expectedBytes: 1024))
+        checkEqual(env.messages.last, "下载完成，正在校验并安装更新…")
+
+        updater.succeed(version: "1.2.3")
+        checkEqual(env.quitForSelfUpdateCount, 1)
+        check(env.messages.last?.contains("正在重启") == true, "success must request restart")
+        coordinator.menuAction()
+        checkEqual(env.alerts.count, 1)
+        checkEqual(env.messages.last, "更新已安装，正在重启应用…")
+        checkEqual(scheduleChanges, 0)
+        check(coordinator.nextCheckDeadline == nil, "self update must not schedule timers")
+    }
+
+    runTest("failed self update keeps the app untouched and reports safely") {
+        let (coordinator, _, env, updater) = makeFlow()
+        env.alertChoice = 0
+        coordinator.menuAction()
+        env.alertChoice = 1
+        updater.fail(MessageError("更新包 SHA-256 校验失败"))
+        checkEqual(env.alerts.last?.title, "更新失败")
+        check(env.alerts.last?.detail.contains("更新包 SHA-256 校验失败") == true,
+              "failure detail missing")
+        check(env.alerts.last?.detail.contains("原应用保持不变") == true,
+              "failure must reassure the app is untouched")
+        check(env.messages.last?.contains("更新失败，原应用保持不变") == true,
+              "failure status missing")
+        checkEqual(env.quitForSelfUpdateCount, 0)
+
+        env.alertChoice = 0
+        updater.fail(MessageError("磁盘已满"))
+        checkEqual(env.opened.last, page + "/tag/v1.2.3")
+
+        env.alertChoice = 0
+        coordinator.menuAction()
+        checkEqual(updater.startCalls.count, 2)
+    }
+
+    runTest("homebrew update advises brew and allows direct overwrite or page") {
+        let (coordinator, _, env, updater) = makeFlow(brew: true)
+        env.alertChoice = 1
+        coordinator.menuAction()
+        checkEqual(env.alerts.last?.buttons, ["直接覆盖更新", "打开发布页", "稍后"])
+        check(env.alerts.last?.detail.contains("brew upgrade --cask orange-beam") == true,
+              "brew advice missing")
+        check(env.alerts.last?.detail.contains("建议") == true, "brew recommendation missing")
+        checkEqual(updater.startCalls.count, 0)
+        checkEqual(env.opened.last, page + "/tag/v1.2.3")
+
+        env.alertChoice = 0
+        coordinator.menuAction()
+        checkEqual(updater.startCalls.count, 1)
+        checkEqual(env.quitForSelfUpdateCount, 0)
+        updater.succeed(version: "1.2.3")
+        checkEqual(env.quitForSelfUpdateCount, 1)
+    }
+
+    runTest("self update falls back to release page when unsafe or unsupported") {
+        let cases: [(writable: Bool, bundle: Bool, downloadURL: String?, sha: String?, detail: String)] = [
+            (false, true, asset, digest, "不可写"),
+            (true, false, asset, digest, ".app"),
+            (true, true, nil, digest, "缺少 macOS 安装包"),
+            (true, true, asset, nil, "SHA-256"),
+            (true, true, "https://evil.example.com/x.zip", digest, "安全校验"),
+        ]
+        for item in cases {
+            let (coordinator, checker, env, updater) = makeFlow(
+                writable: item.writable,
+                bundle: item.bundle
+            )
+            checker.availableUpdate = .init(
+                version: "1.2.3",
+                url: page + "/tag/v1.2.3",
+                downloadURL: item.downloadURL,
+                sha256: item.sha
+            )
+            env.alertChoice = 0
+            coordinator.menuAction()
+            checkEqual(env.alerts.last?.buttons, ["打开发布页", "稍后"])
+            check(env.alerts.last?.detail.contains(item.detail) == true,
+                  "fallback reason missing: \(item.detail) in \(env.alerts.last?.detail ?? "")")
+            checkEqual(updater.startCalls.count, 0)
+            checkEqual(env.opened.last, page + "/tag/v1.2.3")
+        }
+    }
+
+    runTest("self update start failure is reported without installing") {
+        let (coordinator, _, env, updater) = makeFlow()
+        updater.startResult = false
+        env.alertChoice = 0
+        coordinator.menuAction()
+        checkEqual(env.messages.last, "无法开始更新，请打开发布页手动下载。")
+        checkEqual(env.quitForSelfUpdateCount, 0)
+        updater.startResult = true
+        coordinator.menuAction()
+        checkEqual(updater.startCalls.count, 1)
+    }
 }
