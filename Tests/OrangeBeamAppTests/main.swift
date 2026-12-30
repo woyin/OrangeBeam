@@ -13,6 +13,9 @@ runUpdateScheduleTests()
 runUpdateSelfUpdateTests()
 runAppSelfUpdaterTests()
 runKeyboardInjectorTests()
+runMouseScrollControllerTests()
+MainActor.assumeIsolated { runShottrScrollGuardTests() }
+MainActor.assumeIsolated { runScrollExceptionsEditorTests() }
 runVirtualAudioOutputTests()
 runAudioDriverInstallerTests()
 runXiaomiIntegrationTests()

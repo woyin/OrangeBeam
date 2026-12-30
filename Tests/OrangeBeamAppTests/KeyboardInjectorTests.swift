@@ -4,6 +4,77 @@ import Foundation
 import OrangeBeamCore
 
 func runKeyboardInjectorTests() {
+    runTest("mouse scroll accepts only unmarked discrete wheel events from PID zero") {
+        let protectionFields: [CGEventField] = [
+            .eventSourceUnixProcessID,
+            .scrollWheelEventIsContinuous,
+            .scrollWheelEventScrollPhase,
+            .scrollWheelEventMomentumPhase,
+            .scrollWheelEventMomentumOptionPhase,
+        ]
+        let wheel = CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 2, wheel1: 0, wheel2: -1, wheel3: 0)!
+        for field in protectionFields { wheel.setIntegerValueField(field, value: 0) }
+        check(MouseScrollFilter.accepts(wheel))
+        for field in protectionFields {
+            wheel.setIntegerValueField(field, value: 1)
+            check(!MouseScrollFilter.accepts(wheel), "field \(field) should exclude the event")
+            wheel.setIntegerValueField(field, value: 0)
+        }
+        MouseScrollFilter.mark(wheel)
+        check(!MouseScrollFilter.accepts(wheel))
+        check(!MouseScrollFilter.accepts(CGEvent(source: nil)!))
+    }
+
+    runTest("mouse scroll reverses each delta representation on the selected axes") {
+        let wheel = CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 3, wheel1: 2, wheel2: -3, wheel3: 4)!
+        let vertical: [CGEventField] = [
+            .scrollWheelEventDeltaAxis1, .scrollWheelEventFixedPtDeltaAxis1, .scrollWheelEventPointDeltaAxis1,
+            .scrollWheelEventRawDeltaAxis1, .scrollWheelEventAcceleratedDeltaAxis1,
+        ]
+        let horizontal: [CGEventField] = [
+            .scrollWheelEventDeltaAxis2, .scrollWheelEventFixedPtDeltaAxis2, .scrollWheelEventPointDeltaAxis2,
+            .scrollWheelEventRawDeltaAxis2, .scrollWheelEventAcceleratedDeltaAxis2,
+        ]
+        for (index, field) in vertical.enumerated() {
+            wheel.setDoubleValueField(field, value: Double(index + 1))
+        }
+        for (index, field) in horizontal.enumerated() {
+            wheel.setDoubleValueField(field, value: -Double(index + 6))
+        }
+        wheel.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1, value: 1.5)
+        let verticalBefore = vertical.map(wheel.getDoubleValueField)
+        let horizontalBefore = horizontal.map(wheel.getDoubleValueField)
+        let thirdBefore = wheel.getIntegerValueField(.scrollWheelEventDeltaAxis3)
+        let originalPixels = MouseScrollFilter.pixels(wheel)
+        checkEqual(originalPixels.x, -8)
+        checkEqual(originalPixels.y, 3)
+        MouseScrollFilter.reverse(wheel, vertical: true, horizontal: false)
+        checkEqual(vertical.map(wheel.getDoubleValueField), verticalBefore.map { -$0 })
+        checkEqual(horizontal.map(wheel.getDoubleValueField), horizontalBefore)
+        MouseScrollFilter.reverse(wheel, vertical: false, horizontal: true)
+        checkEqual(horizontal.map(wheel.getDoubleValueField), horizontalBefore.map { -$0 })
+        checkEqual(wheel.getIntegerValueField(.scrollWheelEventDeltaAxis3), thirdBefore)
+        wheel.setIntegerValueField(.scrollWheelEventPointDeltaAxis1, value: 0)
+        wheel.setIntegerValueField(.scrollWheelEventPointDeltaAxis2, value: 0)
+        wheel.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis2, value: 0)
+        let fallbackPixels = MouseScrollFilter.pixels(wheel)
+        checkEqual(fallbackPixels.x, horizontalBefore[0] * -10)
+        checkEqual(fallbackPixels.y, -15)
+    }
+
+    runTest("keyboardInjector marks the remote wheel before handing it to the event poster") {
+        var captured: [CGEvent] = []
+        let injector = KeyboardInjector(eventPoster: { captured.append($0) })
+        injector.perform(RemoteAction(kind: .scrollUp))
+        checkEqual(captured.count, 1)
+        guard let wheel = captured.first else { return }
+        checkEqual(wheel.type, .scrollWheel)
+        checkEqual(wheel.getIntegerValueField(.scrollWheelEventDeltaAxis1), 5)
+        check(wheel.getIntegerValueField(.eventSourceUserData) != 0)
+        wheel.setIntegerValueField(.eventSourceUnixProcessID, value: 0)
+        check(!MouseScrollFilter.accepts(wheel))
+    }
+
     runTest("xiaomi ignores stale voice reports after disconnect") {
         let coordinator = XiaomiRemoteCoordinator(settings: .defaultSettings, recoveryURL: nil)
         let monitor = XiaomiHIDMonitor()

@@ -154,6 +154,7 @@ public struct Settings: Equatable {
     public var pointerSpeedPreset: PointerSpeedPreset
     /// Percentage stored for PointerSpeedPreset.custom, 10...150.
     public var pointerSpeedCustom: Int
+    public var mouseScroll = MouseScrollSettings()
 
     public init(
         cycle: [Bool] = [true, true, false, false],
@@ -202,12 +203,19 @@ public struct Settings: Equatable {
         return pointerSpeedPreset
     }
 
+    private static let scrollExceptionPrefix = "mouse_scroll_exception."
+
     /// Lenient: unknown keys and invalid values keep their defaults, so a
     /// damaged or older file never prevents the app from starting.
     public static func parse(_ text: String) -> Settings {
         var settings = Settings()
         var presetKey = settings.pointerSpeedPreset.key
         var customPercent = settings.pointerSpeedCustom
+        var scrollSpeed: Double?
+        var hasScrollDuration = false
+        var legacyShottrEnabled = true
+        var scrollExceptionsExplicit = false
+        var scrollExceptions: [String: ScrollException] = [:]
         for line in text.components(separatedBy: .newlines) {
             guard let separator = line.firstIndex(of: "=") else { continue }
             let key = line[line.startIndex..<separator].trimmingCharacters(in: .whitespaces)
@@ -279,12 +287,38 @@ public struct Settings: Equatable {
                 if let percent = Int(value) {
                     customPercent = clampSpeedPercent(percent)
                 }
+            case "mouse_scroll_reverse_vertical":
+                if let enabled = parseSettingBool(value) { settings.mouseScroll.reverseVertical = enabled }
+            case "mouse_scroll_reverse_horizontal":
+                if let enabled = parseSettingBool(value) { settings.mouseScroll.reverseHorizontal = enabled }
+            case "mouse_scroll_smooth":
+                if let enabled = parseSettingBool(value) { settings.mouseScroll.smooth = enabled }
+            case "mouse_scroll_shottr_compatibility":
+                if let enabled = parseSettingBool(value) { legacyShottrEnabled = enabled }
+            case "mouse_scroll_exceptions_explicit":
+                if let explicit = parseSettingBool(value) { scrollExceptionsExplicit = explicit }
+            case "mouse_scroll_step":
+                if let step = Double(value) { settings.mouseScroll.step = step }
+            case "mouse_scroll_speed":
+                if let speed = Double(value) { scrollSpeed = speed }
+            case "mouse_scroll_duration":
+                hasScrollDuration = true
+                if let duration = Double(value) { settings.mouseScroll.duration = duration }
             default:
-                break
+                if key.hasPrefix(Self.scrollExceptionPrefix),
+                   let bundleID = ScrollException.normalizedBundleID(String(key.dropFirst(Self.scrollExceptionPrefix.count))),
+                   let exception = ScrollException(configValue: value) {
+                    scrollExceptions[bundleID] = exception
+                }
             }
+        }
+        if scrollExceptionsExplicit || !scrollExceptions.isEmpty || !legacyShottrEnabled {
+            settings.mouseScroll.exceptions = scrollExceptions
         }
         settings.pointerSpeedPreset = PointerSpeedPreset.fromKey(presetKey, customPercent: customPercent) ?? .default
         settings.pointerSpeedCustom = customPercent
+        // The speed key is shared with the legacy format. The new duration key identifies the new scale.
+        if hasScrollDuration, let scrollSpeed { settings.mouseScroll.speed = scrollSpeed }
         return settings
     }
 
@@ -310,6 +344,23 @@ public struct Settings: Equatable {
         lines.append("last-update-check=" + (lastUpdateCheck.map { String($0) } ?? ""))
         lines.append("pointer_speed_preset=" + pointerSpeedPreset.key)
         lines.append("pointer_speed_custom=" + String(clampSpeedPercent(pointerSpeedCustom)))
+        lines.append("mouse_scroll_reverse_vertical=\(mouseScroll.reverseVertical)")
+        lines.append("mouse_scroll_reverse_horizontal=\(mouseScroll.reverseHorizontal)")
+        lines.append("mouse_scroll_smooth=\(mouseScroll.smooth)")
+        lines.append("mouse_scroll_exceptions_explicit=true")
+        var exceptions: [String: String] = [:]
+        for (key, exception) in mouseScroll.exceptions.sorted(by: { $0.key < $1.key }) {
+            let value = exception.configValue
+            if let bundleID = ScrollException.normalizedBundleID(key), !value.isEmpty {
+                exceptions[bundleID] = value
+            }
+        }
+        for (bundleID, value) in exceptions.sorted(by: { $0.key < $1.key }) {
+            lines.append("\(Self.scrollExceptionPrefix)\(bundleID)=\(value)")
+        }
+        lines.append("mouse_scroll_step=" + formatRustDouble(mouseScroll.step))
+        lines.append("mouse_scroll_speed=" + formatRustDouble(mouseScroll.speed))
+        lines.append("mouse_scroll_duration=" + formatRustDouble(mouseScroll.duration))
         return lines.map { $0 + "\n" }.joined()
     }
 

@@ -275,5 +275,8 @@ runHIDMappingModelTests()
 runButtonGestureEngineTests()
 runUpdateTests()
 
+runMouseSettingsTests()
+runMouseScrollMotionTests()
+
 print("OrangeBeamCoreTests: \(passedTests) passed, \(failedTests) failed (\(passedAssertions) assertions)")
 exit(failedTests == 0 ? 0 : 1)

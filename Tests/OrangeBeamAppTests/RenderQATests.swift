@@ -13,9 +13,9 @@ private func qaTabs() throws {
           let tabs = root.arrangedSubviews.compactMap({ $0 as? NSTabView }).first else {
         throw MessageError("Missing tabs")
     }
-    let expectedTabs = ["Spotlight", "小米遥控器", "系统"]
+    let expectedTabs = ["系统", "Spotlight", "小米遥控器", "鼠标"]
     guard tabs.tabViewItems.map(\.label) == expectedTabs else {
-        throw MessageError("Expected three settings pages, got \(tabs.tabViewItems.map(\.label))")
+        throw MessageError("Expected four settings pages, got \(tabs.tabViewItems.map(\.label))")
     }
 
     func controls(in view: NSView) -> [NSControl] {
@@ -45,10 +45,14 @@ private func qaTabs() throws {
         }
     }
 
+    guard tabs.selectedTabViewItem === tabs.tabViewItems.first else {
+        throw MessageError("System should be selected initially")
+    }
     let requiredLabels = [
+        ["设备功能", "权限", "更新", "关于"],
         ["Spotlight 翻页器", "速度挡位", "长按下一页", "演示效果", "当前特效", "背景遮罩", "演讲计时", "课堂倒计时"],
         ["小米遥控器", "双击间隔", "长按阈值", "语音输入", "语音触发键", "音频驱动", "虚拟音频设备"],
-        ["设备功能", "权限", "更新", "关于"],
+        ["鼠标滚动", "滚动步长", "滚动速度", "平滑时长"],
     ]
     let effectCases: [(Effect, [String], [String])] = [
         (.spotlight, ["光圈半径", "背景遮罩"], ["光点大小", "边框粗细", "放大倍数"]),
@@ -58,9 +62,9 @@ private func qaTabs() throws {
     ]
     for (effect, expected, unwanted) in effectCases {
         panel.setEffect(effect)
-        tabs.selectTabViewItem(tabs.tabViewItems[0])
+        tabs.selectTabViewItem(tabs.tabViewItems[1])
         window.layoutIfNeeded()
-        guard let page = tabs.tabViewItems[0].view else {
+        guard let page = tabs.tabViewItems[1].view else {
             throw MessageError("Missing Spotlight page for effect options")
         }
         let labels = Set(controls(in: page).compactMap { ($0 as? NSTextField)?.stringValue })
@@ -114,7 +118,7 @@ private func qaTabs() throws {
             guard requiredLabels[index].allSatisfy(labels.contains) else {
                 throw MessageError("Missing settings content on \(item.label)")
             }
-            if index == 0 {
+            if item.label == "Spotlight" {
                 let expectedReadback = ["连接 Spotlight 后生效", "当前速度：50% · 断开后恢复 100%", "当前速度：100%（设备原值）"][scenario]
                 guard let segment = pageControls.compactMap({ $0 as? NSSegmentedControl }).first,
                       segment.selectedSegment == [3, 3, 4][scenario],
@@ -123,7 +127,7 @@ private func qaTabs() throws {
                     throw MessageError("Pointer speed preset, custom percentage or readback mismatch")
                 }
             }
-            if index == 2 {
+            if item.label == "系统" {
                 let visible = pageControls.compactMap { $0 as? NSButton }.filter { $0.title == "去设置" }.count
                 let buttonTitles = Set(pageControls.compactMap { ($0 as? NSButton)?.title })
                 guard visible == permissions.filter({ !$0 }).count,
@@ -165,12 +169,13 @@ private func qaTabs() throws {
         }
     }
 
-    // System master switches add/remove device tabs; only 系统 remains when both are off.
+    // System master switches change device tabs. 系统 and 鼠标 remain available.
+    panel.selectTab(identifier: "system")
     panel.apply(settings: Settings(spotlightEnabled: false, xiaomiEnabled: false))
-    guard tabs.tabViewItems.map(\.label) == ["系统"],
+    guard tabs.tabViewItems.map(\.label) == ["系统", "鼠标"],
           (tabs.selectedTabViewItem?.identifier as? String) == "system",
           let systemPage = tabs.selectedTabViewItem?.view else {
-        throw MessageError("Disabled devices should leave only the system tab")
+        throw MessageError("Disabled devices should leave the System and Mouse tabs")
     }
     let systemButtons = controls(in: systemPage).compactMap { $0 as? NSButton }
     guard let spotlightSwitch = systemButtons.first(where: { $0.title == "启用 Spotlight" }),
@@ -179,7 +184,7 @@ private func qaTabs() throws {
         throw MessageError("System device master switches missing or not off")
     }
     xiaomiSwitch.performClick(nil)
-    guard tabs.tabViewItems.map(\.label) == ["小米遥控器", "系统"],
+    guard tabs.tabViewItems.map(\.label) == ["系统", "小米遥控器", "鼠标"],
           (tabs.selectedTabViewItem?.identifier as? String) == "system",
           let xiaomiItem = tabs.tabViewItems.first(where: { $0.label == "小米遥控器" }),
           let xiaomiPage = xiaomiItem.view else {
@@ -192,24 +197,131 @@ private func qaTabs() throws {
         throw MessageError("Xiaomi tab controls should be enabled after enabling the master switch")
     }
     spotlightSwitch.performClick(nil)
-    guard tabs.tabViewItems.map(\.label) == ["Spotlight", "小米遥控器", "系统"],
+    guard tabs.tabViewItems.map(\.label) == ["系统", "Spotlight", "小米遥控器", "鼠标"],
           (tabs.selectedTabViewItem?.identifier as? String) == "system" else {
-        throw MessageError("Enabling both devices should show all three tabs")
+        throw MessageError("Enabling both devices should show all four tabs")
     }
     // Removing the currently selected device tab falls back to 系统.
     tabs.selectTabViewItem(xiaomiItem)
     panel.apply(settings: Settings(spotlightEnabled: true, xiaomiEnabled: false))
-    guard tabs.tabViewItems.map(\.label) == ["Spotlight", "系统"],
+    guard tabs.tabViewItems.map(\.label) == ["系统", "Spotlight", "鼠标"],
           (tabs.selectedTabViewItem?.identifier as? String) == "system" else {
         throw MessageError("Removing the selected Xiaomi tab should fall back to System")
     }
-    tabs.selectTabViewItem(tabs.tabViewItems[0])
+    tabs.selectTabViewItem(tabs.tabViewItems[1])
     panel.apply(settings: Settings(spotlightEnabled: false, xiaomiEnabled: false))
-    guard tabs.tabViewItems.map(\.label) == ["系统"],
+    guard tabs.tabViewItems.map(\.label) == ["系统", "鼠标"],
           (tabs.selectedTabViewItem?.identifier as? String) == "system" else {
         throw MessageError("Removing the selected Spotlight tab should fall back to System")
     }
-    print("PASS three native settings pages: 9 AppKit renders, connection header, speed readback and permission states within bounds")
+    guard let mouseItem = tabs.tabViewItems.first(where: { ($0.identifier as? String) == "mouse" }),
+          let mousePage = mouseItem.view else {
+        throw MessageError("Missing Mouse settings page")
+    }
+    let panelSize = window.frame.size
+    tabs.selectTabViewItem(mouseItem)
+    var updates: [MouseScrollSettings] = []
+    panel.onMouseScrollChanged = { updates.append($0) }
+    var settings = Settings()
+    settings.mouseScroll.reverseHorizontal = true
+    settings.mouseScroll.step = 21.5
+    settings.mouseScroll.speed = 1.25
+    settings.mouseScroll.duration = 2.20
+    panel.apply(settings: settings)
+    window.layoutIfNeeded()
+
+    let mouseControls = controls(in: mousePage)
+    let buttons = mouseControls.compactMap { $0 as? NSButton }
+    let sliders = mouseControls.compactMap { $0 as? NSSlider }
+    let labels = mouseControls.compactMap { ($0 as? NSTextField)?.stringValue }
+    guard tabs.selectedTabViewItem === mouseItem, updates.isEmpty,
+          let vertical = buttons.first(where: { $0.title == "反转垂直滚动" }), vertical.state == .off,
+          let horizontal = buttons.first(where: { $0.title == "反转水平滚动" }), horizontal.state == .on,
+          let smooth = buttons.first(where: { $0.title == "平滑滚动" }), smooth.state == .off,
+          let exceptions = buttons.first(where: { $0.title == "应用例外（1）…" }),
+          let mousePanel = exceptions.target as? MousePanelView,
+          let reset = buttons.first(where: { $0.title == "恢复默认" }),
+          sliders.count == 3,
+          let step = sliders.first(where: { $0.minValue == 1 && $0.maxValue == 100 }),
+          let speed = sliders.first(where: { $0.minValue == 0.5 && $0.maxValue == 5 }),
+          let duration = sliders.first(where: { $0.minValue == 0.1 && $0.maxValue == 5 }),
+          step.doubleValue == 21.5, speed.doubleValue == 1.25, duration.doubleValue == 2.20,
+          !step.isEnabled, !speed.isEnabled, !duration.isEnabled,
+          ["21.5", "1.25", "2.20"].allSatisfy(labels.contains),
+          labels.contains(where: { $0.contains("Mos") }) else {
+        throw MessageError("Mouse settings readback or slider ranges mismatch")
+    }
+    func send(_ control: NSControl) throws {
+        guard control.sendAction(control.action, to: control.target) else {
+            throw MessageError("Missing Mouse control action")
+        }
+    }
+    vertical.state = .on
+    try send(vertical)
+    horizontal.state = .off
+    try send(horizontal)
+    smooth.state = .on
+    try send(smooth)
+    guard step.isEnabled, speed.isEnabled, duration.isEnabled else {
+        throw MessageError("Smoothing sliders should be available when enabled")
+    }
+    step.doubleValue = 100
+    try send(step)
+    speed.doubleValue = 5
+    try send(speed)
+    duration.doubleValue = 0.1
+    try send(duration)
+    var editorInputs: [[String: ScrollException]] = []
+    mousePanel.editExceptions = { rules in
+        editorInputs.append(rules)
+        return nil
+    }
+    try send(exceptions)
+    guard updates.count == 6, exceptions.title == "应用例外（1）…",
+          editorInputs == [settings.mouseScroll.exceptions] else {
+        throw MessageError("Canceling Mouse exceptions changed settings or the count")
+    }
+    let savedRules: [String: ScrollException] = ["com.example.one": .smooth, "com.example.two": .reverse]
+    mousePanel.editExceptions = { rules in
+        editorInputs.append(rules)
+        return savedRules
+    }
+    try send(exceptions)
+    guard exceptions.title == "应用例外（2）…",
+          editorInputs == [settings.mouseScroll.exceptions, settings.mouseScroll.exceptions] else {
+        throw MessageError("Saving Mouse exceptions did not update the count")
+    }
+    window.layoutIfNeeded()
+    let mouseDocument = (mousePage as? NSScrollView)?.documentView ?? mousePage
+    let mouseBounds = tabs.convert(mouseDocument.bounds, from: mouseDocument).insetBy(dx: 6, dy: 6)
+    try inspect(mouseControls, inside: mouseBounds, in: tabs, context: "鼠标应用例外保存后")
+    var expectedAfterEdit = updates[5]
+    expectedAfterEdit.exceptions = savedRules
+    guard updates.count == 7, updates.last == expectedAfterEdit,
+          updates[0].reverseVertical && updates[0].reverseHorizontal,
+          updates[1].reverseVertical && !updates[1].reverseHorizontal,
+          let latest = updates.last, latest.smooth,
+          updates[5].exceptions == settings.mouseScroll.exceptions,
+          updates[3].step == 100 && updates[3].speed == 1.25 && updates[3].duration == 2.20,
+          updates[4].step == 100 && updates[4].speed == 5 && updates[4].duration == 2.20,
+          latest.step == 100 && latest.speed == 5 && latest.duration == 0.1 else {
+        throw MessageError("Mouse settings callbacks did not preserve independent changes")
+    }
+    try send(reset)
+    window.layoutIfNeeded()
+    let resetLabels = mouseControls.compactMap { ($0 as? NSTextField)?.stringValue }
+    guard updates.count == 8, updates.last == MouseScrollSettings(),
+          vertical.state == .off, horizontal.state == .off, smooth.state == .off, exceptions.title == "应用例外（1）…",
+          updates.last?.exceptions == ["cc.ffitch.shottr": [.smooth, .reverse]],
+          !step.isEnabled, !speed.isEnabled, !duration.isEnabled,
+          step.doubleValue == 33.6, speed.doubleValue == 2.70, duration.doubleValue == 4.35,
+          ["33.6", "2.70", "4.35"].allSatisfy(resetLabels.contains) else {
+        throw MessageError("Mouse reset did not restore defaults")
+    }
+    guard window.frame.size == panelSize else {
+        throw MessageError("Mouse settings resized the panel")
+    }
+    print("PASS four native settings pages: layout, device tabs and Mouse settings callbacks")
 }
 
 private func qaApplicationEdges() throws {

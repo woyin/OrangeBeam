@@ -42,6 +42,7 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
     private var audioDriverBusy = false
     private var hotkeys: HotkeyManager?
     private let cursor = CursorHider()
+    private let mouseScroll = MainActor.assumeIsolated { MouseScrollController() }
     private var panel: ControlPanel?
     private var message = ""
     private var menuBar: MenuBarController?
@@ -173,6 +174,7 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
             exitAfter = now + Double(demo.seconds)
             refreshMenu()
         } else {
+            MainActor.assumeIsolated { mouseScroll.apply(settings.mouseScroll) }
             showControls()
             if settings.spotlightEnabled {
                 remote.start()
@@ -206,6 +208,9 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
         // A hidden panel (for example while using the status item menu) must
         // not run synchronous TCC permission queries on the main thread.
         refreshPanel(permissions: Self.activationQueriesPermissions(panelVisible: panelVisible))
+        if panelVisible && launchFinished && initialDemo == nil && !closing {
+            MainActor.assumeIsolated { mouseScroll.apply(settings.mouseScroll) }
+        }
     }
 
     /// Reopen events (for example `open` on a running app) are the reliable
@@ -240,6 +245,7 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        MainActor.assumeIsolated { mouseScroll.stop() }
         xiaomi.stop()
         voice.stop()
         guard remote.shouldDelayTermination else { return .terminateNow }
@@ -252,6 +258,7 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
 
     func applicationWillTerminate(_ notification: Notification) {
         closing = true
+        MainActor.assumeIsolated { mouseScroll.stop() }
         stopTimers()
         retireSignalWakeups()
         retireSystemObservers()
@@ -593,6 +600,12 @@ final class AppController: NSObject, NSApplicationDelegate, ControlPanelDelegate
                 voiceDelegate: self
             )
             created.delegate = self
+            created.onMouseScrollChanged = { [weak self] settings in
+                guard let self, self.initialDemo == nil, !self.closing else { return }
+                self.settings.mouseScroll = settings
+                MainActor.assumeIsolated { self.mouseScroll.apply(settings) }
+                self.saveSettings()
+            }
             created.setXiaomiModel(xiaomiModel)
             panel = created
         }

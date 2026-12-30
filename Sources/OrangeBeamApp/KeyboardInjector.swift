@@ -145,7 +145,8 @@ final class KeyboardInjector {
             logStandardError("KeyboardInjector: failed to create scroll event")
             return
         }
-        event.post(tap: .cghidEventTap)
+        MouseScrollFilter.mark(event)
+        eventPoster(event)
     }
 
     func postContextMenu() {

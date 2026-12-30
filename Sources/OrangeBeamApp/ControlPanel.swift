@@ -203,9 +203,10 @@ private final class DeviceStatusCard: NSView {
     }
 }
 
-/// Native AppKit control panel with persistent device status and three settings pages.
+/// Native AppKit control panel with persistent device status and native settings pages.
 final class ControlPanel: NSObject {
     weak var delegate: ControlPanelDelegate?
+    var onMouseScrollChanged: ((MouseScrollSettings) -> Void)?
     let window: NSWindow
 
     private let spotlightCard = DeviceStatusCard(
@@ -255,6 +256,8 @@ final class ControlPanel: NSObject {
     private let xiaomiEnabledCheckbox = NSButton(checkboxWithTitle: "启用小米遥控器", target: nil, action: nil)
     private let xiaomiPanel: XiaomiPanelView
     private let voicePanel: VoicePanelView
+    private let mousePanel: MousePanelView
+    private var mouseTabItem: NSTabViewItem?
     private let tabView = NSTabView()
     private var spotlightTabItem: NSTabViewItem?
     private var xiaomiTabItem: NSTabViewItem?
@@ -411,9 +414,13 @@ final class ControlPanel: NSObject {
         self.window = window
         self.xiaomiPanel = XiaomiPanelView(settings: xiaomi, delegate: xiaomiDelegate)
         self.voicePanel = VoicePanelView(settings: voice, delegate: voiceDelegate)
+        self.mousePanel = MousePanelView(settings: settings.mouseScroll, contentWidth: PANEL_CONTENT_WIDTH)
 
         super.init()
 
+        mousePanel.onSettingsChanged = { [weak self] settings in
+            self?.onMouseScrollChanged?(settings)
+        }
         spotlightCard.onClick = { [weak self] in
             self?.toggleSpotlightFromCard()
         }
@@ -718,6 +725,7 @@ final class ControlPanel: NSObject {
             ("spotlight", "Spotlight", spotlightViews),
             ("xiaomi", "小米遥控器", [xiaomiPanel, separator(), voicePanel]),
             ("system", "系统", systemViews),
+            ("mouse", "鼠标", [mousePanel]),
         ]
         for spec in tabSpecs {
             let item = NSTabViewItem(identifier: spec.id)
@@ -727,6 +735,7 @@ final class ControlPanel: NSObject {
             case "spotlight": spotlightTabItem = item
             case "xiaomi": xiaomiTabItem = item
             case "system": systemTabItem = item
+            case "mouse": mouseTabItem = item
             default: break
             }
         }
@@ -762,6 +771,7 @@ final class ControlPanel: NSObject {
     /// Seeds every control from stored settings. Only called on construction or
     /// when the controller changes settings from outside the panel.
     func apply(settings: Settings) {
+        mousePanel.apply(settings: settings.mouseScroll)
         for (slot, control) in cycleButtons.enumerated() where slot < settings.cycle.count {
             control.state = settings.cycle[slot] ? .on : .off
         }
@@ -1051,16 +1061,16 @@ final class ControlPanel: NSObject {
         voicePanel.setMasterEnabled(xiaomiOn)
     }
 
-    /// Only enabled devices get a tab; 系统 is always present. Preserve the
-    /// current selection when possible, otherwise fall back to 系统.
+    /// Device tabs follow their switches. 系统 and 鼠标 are always present.
+    /// Preserve the current selection when possible, otherwise fall back to 系统.
     private func updateDeviceFeatureTabs() {
-        guard let systemTab = systemTabItem else { return }
+        guard let systemTab = systemTabItem, let mouseTab = mouseTabItem else { return }
         let selectedID = tabView.selectedTabViewItem?.identifier as? String
         let hadSelection = tabView.selectedTabViewItem != nil
-        var visible: [NSTabViewItem] = []
+        var visible: [NSTabViewItem] = [systemTab]
         if spotlightEnabledCheckbox.state == .on, let spotlightTabItem { visible.append(spotlightTabItem) }
         if xiaomiEnabledCheckbox.state == .on, let xiaomiTabItem { visible.append(xiaomiTabItem) }
-        visible.append(systemTab)
+        visible.append(mouseTab)
         let currentIDs = tabView.tabViewItems.compactMap { $0.identifier as? String }
         let visibleIDs = visible.compactMap { $0.identifier as? String }
         if currentIDs != visibleIDs {
